@@ -20,6 +20,12 @@
 - .NET 4.0 默认协议是 `Ssl3 / Tls`，Windows 11 早就禁用了，遇到 TLS 1.2 站点会报「未能创建 SSL/TLS 安全通道」
 - 热群里「@ 也不理」：唤醒原因排队时被概率类唤醒淹没（桥接程序里修的，不在本仓库）
 
+## 下载（不想自己编译的话）
+
+到 [Releases](https://github.com/shihaoyu1/wxts-downloader/releases/latest) 直接下：
+
+- Windows：`WxtsDownloader-x.y-win.exe`（免安装单文件）
+- Android：`WxtsDownloader-x.y-android.apk`（API 24+，装过旧版请先卸载，签名换过）
 ## 实测
 
 测试环境：自带限速服务器（`tools/bench_server.py`），单个镜像整体限速 1.5 MB/s，每个连接速度在 80~360 KB/s 之间随机抖动，文件 64 MB。
