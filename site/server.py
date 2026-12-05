@@ -1,0 +1,2412 @@
+# -*- coding: utf-8 -*-
+"""
+NB 文件站 · 局域网 ZIP 上传下载
+------------------------------------------------
+纯 Python 标准库，无需安装任何第三方依赖。
+
+功能：
+  * 上传单个 / 多个文件，或整个文件夹
+  * 上传前为重命名，服务器自动打包成 ZIP
+  * 下载列表、下载 ZIP、删除 ZIP
+  * 动态壁纸背景（视频，边缘羽化由前端 CSS 完成）
+
+运行：
+  py server.py
+"""
+
+import hashlib
+import hmac
+import json
+import mimetypes
+import os
+import re
+import shutil
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import uuid
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+import warnings
+
+try:
+    # Python 3.11 起 cgi 被标记弃用，启动时必打一行 DeprecationWarning。
+    # 这里只屏蔽这一条警告，别让它每次启动都往 stderr 里塞噪音。
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        import cgi  # Python <= 3.12
+except ImportError:  # Python 3.13+ 已移除
+    cgi = None
+
+
+APP_VERSION = "1.0.0"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# 补几个 Windows 注册表里常缺的 MIME，否则安卓/手机会当成未知文件，甚至不给下载
+mimetypes.add_type("application/vnd.android.package-archive", ".apk")
+mimetypes.add_type("application/vnd.microsoft.portable-executable", ".exe")
+mimetypes.add_type("application/zip", ".zip")
+mimetypes.add_type("video/mp4", ".mp4")
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+TOOLS_DIR = os.path.join(STATIC_DIR, "tools")
+DATA_DIR = os.path.join(BASE_DIR, "data")
+ZIP_DIR = os.path.join(DATA_DIR, "zips")
+TMP_DIR = os.path.join(DATA_DIR, "tmp")
+
+for _d in (STATIC_DIR, DATA_DIR, ZIP_DIR, TMP_DIR):
+    os.makedirs(_d, exist_ok=True)
+
+try:
+    MAX_UPLOAD = int(os.environ.get("NB_MAX_UPLOAD_MB", "10240")) * 1024 * 1024
+except ValueError:
+    MAX_UPLOAD = 10240 * 1024 * 1024
+DEFAULT_PORT = int(os.environ.get("NB_PORT", "8000"))
+
+# 已经压缩过的格式直接存储，节省 CPU；其余使用 deflate
+STORE_EXTS = {
+    ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v",
+    ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wav", ".opus",
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".ico", ".heic",
+    ".zip", ".7z", ".rar", ".gz", ".bz2", ".xz",
+    ".docx", ".xlsx", ".pptx", ".apk", ".jar", ".pdf",
+}
+INVALID_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+}
+
+STATUS_LOCK = threading.Lock()
+UPLOAD_STATUS = {}
+ZIP_LOCK = threading.Lock()
+
+# --------------------------------------------------------------------------
+# 删除密钥 / 管理端
+# --------------------------------------------------------------------------
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+DELETE_KEY_TTL = 60            # 密钥有效期（秒）
+ADMIN_TOKEN_TTL = 2 * 3600     # 管理端登录有效期
+
+
+def read_config():
+    """读 config.json；文件缺失或损坏时返回空字典，绝不抛。"""
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        return cfg if isinstance(cfg, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_config(cfg):
+    """原子写回 config.json（先写临时文件再替换，避免写一半断电把配置弄坏）。"""
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG_PATH)
+
+KEY_LOCK = threading.Lock()
+_KEY_STATE = {"key": "", "window": 0}
+
+_ADMIN_LOCK = threading.Lock()
+_ADMIN_TOKENS = {}
+
+
+def load_admin_password():
+    """管理端口令：环境变量 NB_ADMIN_PASSWORD 优先，否则读写 config.json"""
+    env = os.environ.get("NB_ADMIN_PASSWORD", "").strip()
+    if env:
+        return env
+    cfg = {}
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        pwd = str(cfg.get("admin_password", "")).strip()
+        if pwd:
+            return pwd
+    except (OSError, ValueError):
+        cfg = {}
+    pwd = secrets.token_urlsafe(9)
+    if not isinstance(cfg, dict):
+        cfg = {}
+    cfg["admin_password"] = pwd
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+    return pwd
+
+
+ADMIN_PASSWORD = load_admin_password()
+
+
+def load_flag(name, default=False):
+    """从 config.json 读一个布尔开关；文件缺失/损坏时用默认值。"""
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        if isinstance(cfg, dict) and name in cfg:
+            return bool(cfg[name])
+    except (OSError, ValueError):
+        pass
+    return default
+
+
+# 诊断页会把验证码的**正确字符**直接打在页面上，等于绕过人机验证。
+# 开着它就不该对公网开放，所以默认关闭；本地排障时在 config.json 里写
+# "enable_diag": true 再重启。
+DIAG_ENABLED = load_flag("enable_diag", False)
+
+
+def current_window():
+    return int(time.time() // DELETE_KEY_TTL)
+
+
+def refresh_key():
+    """返回 (密钥, 窗口号, 剩余秒数)；到点自动轮换"""
+    with KEY_LOCK:
+        w = current_window()
+        if _KEY_STATE["window"] != w or not _KEY_STATE["key"]:
+            _KEY_STATE["key"] = "%06d" % secrets.randbelow(1000000)
+            _KEY_STATE["window"] = w
+        left = DELETE_KEY_TTL - int(time.time() % DELETE_KEY_TTL)
+        return _KEY_STATE["key"], _KEY_STATE["window"], left
+
+
+def expected_key_hash(key, window):
+    """前端计算：sha256(key + ':' + window)"""
+    return hashlib.sha256(("%s:%s" % (key, window)).encode("utf-8")).hexdigest()
+
+
+def key_rotator():
+    while True:
+        try:
+            refresh_key()
+        except Exception:
+            pass
+        time.sleep(2)
+
+
+def issue_admin_token():
+    token = secrets.token_urlsafe(24)
+    now = time.time()
+    with _ADMIN_LOCK:
+        for k in [k for k, exp in _ADMIN_TOKENS.items() if exp < now]:
+            _ADMIN_TOKENS.pop(k, None)
+        _ADMIN_TOKENS[token] = now + ADMIN_TOKEN_TTL
+    return token
+
+
+def check_admin_token(token):
+    if not token:
+        return False
+    with _ADMIN_LOCK:
+        exp = _ADMIN_TOKENS.get(token)
+        if not exp:
+            return False
+        if exp < time.time():
+            _ADMIN_TOKENS.pop(token, None)
+            return False
+        return True
+
+
+# --------------------------------------------------------------------------
+# 访问密钥（站点入口门禁）
+#   现在改为**固定密钥**：存在 config.json 的 access_key 里，重启不变，
+#   管理员可在管理端随时修改。旧版是每天随机生成、只存在内存，重启/过零点
+#   都会变，所有人都得重新输一遍，非常反人类。
+# --------------------------------------------------------------------------
+ACCESS_KEY_TTL = 86400          # 24 小时（登录会话有效期）
+ACCESS_WINDOW_FIXED = 0         # 固定窗口号：前端仍按 sha256(key:window) 校验
+ACCESS_LOCK = threading.Lock()
+_ACCESS_KEY = {"value": ""}
+
+_ACCESS_TOKENS = {}
+_ACCESS_TOKENS_LOCK = threading.Lock()
+TOKENS_PATH = os.path.join(DATA_DIR, "access-tokens.json")
+
+
+def load_access_key():
+    """读取固定访问密钥；没有或格式不对就生成一个并存盘。"""
+    cfg = read_config()
+    key = str(cfg.get("access_key", "")).strip()
+    if re.fullmatch(r"\d{6}", key):
+        return key
+    key = "%06d" % secrets.randbelow(1000000)
+    cfg["access_key"] = key
+    try:
+        write_config(cfg)
+    except OSError:
+        pass
+    return key
+
+
+def get_access_key():
+    with ACCESS_LOCK:
+        if not _ACCESS_KEY["value"]:
+            _ACCESS_KEY["value"] = load_access_key()
+        return _ACCESS_KEY["value"]
+
+
+def set_access_key(new_key):
+    """改访问密钥：必须 6 位数字。
+
+    同时清空所有已登录令牌 —— 换密钥的场景通常是“旧密钥泄露了”，
+    如果不把人踢下线，换了等于没换。
+    """
+    new_key = str(new_key or "").strip()
+    if not re.fullmatch(r"\d{6}", new_key):
+        raise ValueError("访问密钥必须是 6 位数字")
+    with ACCESS_LOCK:
+        cfg = read_config()
+        cfg["access_key"] = new_key
+        write_config(cfg)
+        _ACCESS_KEY["value"] = new_key
+    with _ACCESS_TOKENS_LOCK:
+        _ACCESS_TOKENS.clear()
+        _save_access_tokens_locked()
+    return new_key
+
+
+def access_window():
+    """固定窗口号（保留函数以兼容旧调用）。"""
+    return ACCESS_WINDOW_FIXED
+
+
+def refresh_access_key():
+    """返回 (密钥, 窗口号, 剩余秒数)。密钥固定，不再按天轮换。"""
+    return get_access_key(), ACCESS_WINDOW_FIXED, ACCESS_KEY_TTL
+
+
+def expected_access_hash(key, window):
+    return hashlib.sha256(("%s:%s" % (key, window)).encode("utf-8")).hexdigest()
+
+
+# --------------------------------------------------------------------------
+# 下载直链签名
+#   用途：给「多线程下载器」用。下载器跑在别人电脑上，没有浏览器的 nb_access
+#   Cookie，所以给它一条带时效签名的直链：/dl/<exp-sig>/<文件名>。
+#   链接 30 分钟有效，拿到链接的人只能下这一个文件，不会因此获得站内访问权。
+# --------------------------------------------------------------------------
+DL_LINK_TTL = 1800
+_DL_SECRET_CACHE = {"v": ""}
+
+
+def dl_secret():
+    if _DL_SECRET_CACHE["v"]:
+        return _DL_SECRET_CACHE["v"]
+    cfg = read_config()
+    secret = str(cfg.get("dl_secret", "")).strip()
+    if len(secret) < 32:
+        secret = secrets.token_hex(32)
+        cfg["dl_secret"] = secret
+        try:
+            write_config(cfg)
+        except OSError:
+            pass
+    _DL_SECRET_CACHE["v"] = secret
+    return secret
+
+
+def make_dl_token(name, ttl=DL_LINK_TTL):
+    exp = int(time.time()) + max(60, int(ttl))
+    msg = "%s|%d" % (name, exp)
+    sig = hmac.new(dl_secret().encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    return "%d-%s" % (exp, sig)
+
+
+def check_dl_token(token, name):
+    try:
+        exp_s, sig = str(token).split("-", 1)
+        exp = int(exp_s)
+    except (ValueError, AttributeError):
+        return False
+    if exp < time.time():
+        return False
+    msg = "%s|%d" % (name, exp)
+    want = hmac.new(dl_secret().encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    return secrets.compare_digest(want, sig)
+
+
+# --------------------------------------------------------------------------
+# 客户端版本信息（EXE / APK 自动更新用）
+#   版本号写在 state 里的 tools/version.json，大小与 sha256 每次现场算，
+#   保证客户端拿到的一定是当前磁盘上的真实文件。
+# --------------------------------------------------------------------------
+TOOL_VERSION_FILE = os.path.join(TOOLS_DIR, "version.json")
+_TOOL_VERSION_CACHE = {"at": 0, "data": {}}
+
+
+def _sha256_of(path):
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+    except OSError:
+        return ""
+    return h.hexdigest()
+
+
+def tool_version_info():
+    now = time.time()
+    if now - _TOOL_VERSION_CACHE["at"] < 5 and _TOOL_VERSION_CACHE["data"]:
+        return _TOOL_VERSION_CACHE["data"]
+    declared = {}
+    try:
+        with open(TOOL_VERSION_FILE, "r", encoding="utf-8") as f:
+            declared = json.load(f)
+        if not isinstance(declared, dict):
+            declared = {}
+    except (OSError, ValueError):
+        declared = {}
+    out = {"ok": True}
+    for key, fname in (("windows", "多线程下载器.exe"), ("android", "妄想天使下载器.apk")):
+        path = os.path.join(TOOLS_DIR, fname)
+        meta = dict(declared.get(key) or {}) if isinstance(declared.get(key), dict) else {}
+        try:
+            st = os.stat(path)
+            meta["size"] = st.st_size
+            meta["mtime"] = int(st.st_mtime)
+            meta["sha256"] = _sha256_of(path)
+        except OSError:
+            meta["size"] = 0
+            meta["sha256"] = ""
+        meta["url"] = "/static/tools/" + quote(fname)
+        meta.setdefault("version", "0.0")
+        out[key] = meta
+    _TOOL_VERSION_CACHE["at"] = now
+    _TOOL_VERSION_CACHE["data"] = out
+    return out
+
+
+# --------------------------------------------------------------------------
+# 压缩包内预览
+#   只读打开 zip，列条目 / 流式读取单个条目，全程不落盘。
+#   过大的条目拒绝预览，提示直接下载。
+# --------------------------------------------------------------------------
+PREVIEW_MAX_BYTES = 100 * 1024 * 1024
+
+_PREVIEW_KINDS = {
+    ".mp4": "video", ".webm": "video", ".mkv": "video", ".mov": "video", ".avi": "video",
+    ".mp3": "audio", ".wav": "audio", ".flac": "audio", ".m4a": "audio", ".ogg": "audio",
+    ".png": "image", ".jpg": "image", ".jpeg": "image", ".gif": "image", ".webp": "image",
+    ".bmp": "image", ".svg": "image",
+    ".txt": "text", ".md": "text", ".log": "text", ".json": "text", ".csv": "text",
+    ".ini": "text", ".py": "text", ".js": "text", ".css": "text", ".html": "text",
+    ".xml": "text", ".yml": "text", ".yaml": "text",
+    ".pdf": "pdf",
+    ".doc": "office", ".docx": "office", ".xls": "office", ".xlsx": "office",
+    ".ppt": "office", ".pptx": "office",
+}
+
+_PREVIEW_MIME = {
+    "video": "video/mp4",
+    "audio": "audio/mpeg",
+    "text": "text/plain; charset=utf-8",
+    "pdf": "application/pdf",
+}
+
+
+def preview_kind(filename):
+    return _PREVIEW_KINDS.get(os.path.splitext(filename)[1].lower(), "other")
+
+
+def safe_zip_path(name):
+    """校验压缩包文件名并返回真实路径；不合法返回 None。"""
+    if not name or "/" in name or "\\" in name or not name.lower().endswith(".zip"):
+        return None
+    full = os.path.realpath(os.path.join(ZIP_DIR, name))
+    if os.path.dirname(full) != os.path.realpath(ZIP_DIR) or not os.path.isfile(full):
+        return None
+    return full
+
+
+def zip_entry_list(name, limit=300):
+    """列出压缩包里的文件（跳过目录和 __MACOSX）。"""
+    full = safe_zip_path(name)
+    if not full:
+        return None
+    try:
+        with zipfile.ZipFile(full) as zf:
+            infos = [i for i in zf.infolist()
+                     if not i.is_dir() and not i.filename.startswith("__MACOSX/")]
+            total = len(infos)
+            # 能预览的排前面，同类型按体积从大到小
+            infos.sort(key=lambda i: (preview_kind(i.filename) == "other", -i.file_size))
+            items = [{"name": i.filename, "size": i.file_size,
+                      "kind": preview_kind(i.filename)} for i in infos[:limit]]
+    except (OSError, zipfile.BadZipFile):
+        return None
+    return {"entries": items, "total": total, "truncated": total > limit}
+
+
+# --------------------------------------------------------------------------
+# 预览用的「降质缓存」
+#   隧道带宽只有几百 KB/s，直接播原视频必然卡。第一次预览时用 ffmpeg/Pillow
+#   在本机生成一份小文件（视频 480p / 图片最长边 1600 / 音频 96k），之后直接发缓存。
+#   缓存按 (压缩包 + 条目 + 包大小 + 包修改时间) 做 key，包换了就自动失效。
+# --------------------------------------------------------------------------
+PREVIEW_CACHE_DIR = os.path.join(DATA_DIR, "preview-cache")
+PREVIEW_SRC_MAX = 300 * 1024 * 1024      # 超过这个体积只转前 N 秒
+PREVIEW_CLIP_SECONDS = 60                # 大视频只预览前 60 秒
+_PREVIEW_BUILDING = {}
+_PREVIEW_BUILD_LOCK = threading.Lock()
+
+
+def _ffmpeg_path():
+    cfg = read_config()
+    cand = str(cfg.get("ffmpeg", "")).strip()
+    if cand and os.path.isfile(cand):
+        return cand
+    for c in (os.environ.get("FFMPEG_PATH", ""),
+              os.path.join(BASE_DIR, "tools", "ffmpeg.exe"),
+              r"E:\Users\USER\Documents\deepseek-harness\default-workspace\tools\ffmpeg\ffmpeg-master-latest-win64-gpl\bin\ffmpeg.exe"):
+        if c and os.path.isfile(c):
+            return c
+    return "ffmpeg"
+
+
+PREVIEW_ENCODER_VERSION = 3        # 改了转码参数就 +1，旧缓存自动作废
+
+
+def _preview_key(zip_name, entry, kind):
+    full = safe_zip_path(zip_name)
+    if not full:
+        return None
+    st = os.stat(full)
+    raw = "%s|%s|%d|%d|%s|v%d" % (zip_name, entry, st.st_size, int(st.st_mtime), kind,
+                                  PREVIEW_ENCODER_VERSION)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
+
+
+def preview_cache_file(zip_name, entry, kind):
+    key = _preview_key(zip_name, entry, kind)
+    if not key:
+        return None
+    ext = ".mp4" if kind == "video" else (".mp3" if kind == "audio" else ".jpg")
+    return os.path.join(PREVIEW_CACHE_DIR, key + ext)
+
+
+def build_preview(zip_name, entry, kind):
+    """生成（或复用）降质预览文件，返回本地路径；失败抛异常。"""
+    out = preview_cache_file(zip_name, entry, kind)
+    if not out:
+        raise ValueError("压缩包不存在或已损坏")
+    if os.path.isfile(out) and os.path.getsize(out) > 0:
+        return out
+
+    # 同一个条目只让一个线程去转码，其余等待
+    with _PREVIEW_BUILD_LOCK:
+        busy = _PREVIEW_BUILDING.get(out)
+        if busy is None:
+            _PREVIEW_BUILDING[out] = threading.Event()
+            owner = True
+        else:
+            owner = False
+    if not owner:
+        busy.wait(240)
+        if os.path.isfile(out) and os.path.getsize(out) > 0:
+            return out
+        raise ValueError("预览生成失败或超时")
+
+    tmp = None
+    try:
+        os.makedirs(PREVIEW_CACHE_DIR, exist_ok=True)
+        full = safe_zip_path(zip_name)
+        key = os.path.splitext(os.path.basename(out))[0]
+
+        if kind == "image":
+            # 图片必须先落地才方便 Pillow 处理
+            tmp = os.path.join(TMP_DIR, "pv_%s.bin" % key)
+            with zipfile.ZipFile(full) as zf:
+                info = zf.getinfo(entry)
+                if info.file_size > PREVIEW_SRC_MAX:
+                    raise ValueError("图片太大，请直接下载")
+                with zf.open(info) as src, open(tmp, "wb") as dst:
+                    shutil.copyfileobj(src, dst, 1 << 20)
+            from PIL import Image
+            with Image.open(tmp) as im:
+                im = im.convert("RGB")
+                im.thumbnail((1600, 1600))
+                im.save(out, "JPEG", quality=82, optimize=True)
+            return out
+
+        if kind not in ("video", "audio"):
+            raise ValueError("这个类型不需要转码")
+
+        # 视频/音频：直接把压缩包里的流喂给 ffmpeg（管道），不落盘。
+        # 超大文件（比如 2.4GB 的 mp4）只转前 CLIP_SECONDS 秒，否则既慢又占地方。
+        with zipfile.ZipFile(full) as zf:
+            info = zf.getinfo(entry)
+            src_size = info.file_size
+        clipped = src_size > PREVIEW_SRC_MAX
+        ff = _ffmpeg_path()
+        if kind == "video":
+            cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", "pipe:0"]
+            if clipped:
+                cmd += ["-t", str(PREVIEW_CLIP_SECONDS)]
+            cmd += ["-vf", "scale=-2:480,fps=24",
+                    "-pix_fmt", "yuv420p",           # 手机/浏览器兼容性关键
+                    "-profile:v", "main", "-level", "4.0",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "34",
+                    "-c:a", "aac", "-b:a", "48k", "-ac", "1",
+                    "-movflags", "+faststart", out]
+            timeout = 420
+        else:
+            cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+                   "-c:a", "libmp3lame", "-b:a", "96k"]
+            if clipped:
+                cmd += ["-t", str(PREVIEW_CLIP_SECONDS)]
+            cmd += [out]
+            timeout = 240
+
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            with zipfile.ZipFile(full) as zf:
+                with zf.open(zf.getinfo(entry)) as src:
+                    while True:
+                        chunk = src.read(1 << 20)
+                        if not chunk:
+                            break
+                        proc.stdin.write(chunk)
+        except (BrokenPipeError, OSError):
+            pass          # ffmpeg 达到 -t 时限会提前关管道，正常
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+        try:
+            err = proc.communicate(timeout=timeout)[1]
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raise ValueError("转码超时，这个文件可能太大")
+        if proc.returncode != 0 or not os.path.isfile(out) or os.path.getsize(out) == 0:
+            msg = (err or b"").decode("utf-8", "replace")[:160]
+            raise ValueError("转码失败：" + (msg or "ffmpeg 返回错误"))
+        return out
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        with _PREVIEW_BUILD_LOCK:
+            ev = _PREVIEW_BUILDING.pop(out, None)
+        if ev:
+            ev.set()
+
+
+def load_access_tokens():
+    """启动时把登录令牌读回来，避免重启后所有人都被踢下线。"""
+    try:
+        with open(TOKENS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    now = time.time()
+    with _ACCESS_TOKENS_LOCK:
+        for k, exp in data.items():
+            try:
+                exp = float(exp)
+            except (TypeError, ValueError):
+                continue
+            if exp > now:
+                _ACCESS_TOKENS[str(k)] = exp
+
+
+def save_access_tokens():
+    """把未过期的登录令牌落盘（调用方已持有锁时请用 _save_access_tokens_locked）。"""
+    with _ACCESS_TOKENS_LOCK:
+        _save_access_tokens_locked()
+
+
+def _save_access_tokens_locked():
+    now = time.time()
+    data = {k: exp for k, exp in _ACCESS_TOKENS.items() if exp > now}
+    try:
+        tmp = TOKENS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, TOKENS_PATH)
+    except OSError:
+        pass
+
+
+def issue_access_token():
+    token = secrets.token_urlsafe(24)
+    now = time.time()
+    with _ACCESS_TOKENS_LOCK:
+        for k in [k for k, exp in _ACCESS_TOKENS.items() if exp < now]:
+            _ACCESS_TOKENS.pop(k, None)
+        _ACCESS_TOKENS[token] = now + ACCESS_KEY_TTL
+        _save_access_tokens_locked()
+    return token
+
+
+def check_access_token(token):
+    if not token:
+        return False
+    with _ACCESS_TOKENS_LOCK:
+        exp = _ACCESS_TOKENS.get(token)
+        if not exp:
+            return False
+        if exp < time.time():
+            _ACCESS_TOKENS.pop(token, None)
+            return False
+        return True
+
+
+def access_token_from_headers(headers):
+    raw = headers.get("Cookie", "") or ""
+    for part in raw.split(";"):
+        part = part.strip()
+        if part.startswith("nb_access="):
+            return part[len("nb_access="):].strip()
+    return (headers.get("X-Access-Token", "") or "").strip()
+
+
+# --------------------------------------------------------------------------
+# 工具函数
+# --------------------------------------------------------------------------
+def json_response(handler, obj, status=200):
+    body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.end_headers()
+    if handler.command != "HEAD":
+        try:
+            handler.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+            pass
+
+
+def clean_component(name, max_len=140):
+    """清洗 ZIP 内单个路径组件，保留中文与常见字符。"""
+    name = (name or "").strip()
+    name = name.rstrip(". ")
+    name = INVALID_CHARS.sub("_", name)
+    name = name.replace("\r", "").replace("\n", "")
+    if not name or name in (".", ".."):
+        name = "未命名"
+    if name.split(".")[0].upper() in RESERVED_NAMES:
+        name = "_" + name
+    if len(name) > max_len:
+        stem, ext = os.path.splitext(name)
+        keep = max(1, max_len - len(ext))
+        name = stem[:keep] + ext
+    return name
+
+
+def clean_zip_stem(name):
+    """清洗用户输入的重命名（压缩包名称主体）。"""
+    name = (name or "").strip()
+    if name.lower().endswith(".zip"):
+        name = name[:-4]
+    name = INVALID_CHARS.sub("_", name)
+    name = name.replace("\r", "").replace("\n", "").strip().rstrip(". ")
+    if not name or name in (".", ".."):
+        name = "未命名压缩包"
+    if name.split(".")[0].upper() in RESERVED_NAMES:
+        name = "_" + name
+    return name[:120]
+
+
+def sanitize_relative_path(path):
+    """把浏览器给的相对路径变成安全的 POSIX 相对路径，非法则抛错。"""
+    path = (path or "").replace("\\", "/").strip()
+    if not path:
+        raise ValueError("空路径")
+    if path.startswith("/") or re.match(r"^[A-Za-z]:", path):
+        raise ValueError("不允许绝对路径")
+    raw_parts = path.split("/")
+    if any(p == ".." for p in raw_parts):
+        raise ValueError("不允许 .. 路径")
+    parts = [clean_component(p) for p in raw_parts if p not in ("", ".")]
+    if not parts:
+        raise ValueError("空路径")
+    return "/".join(parts)
+
+
+def unique_path(path, used):
+    """在同一个 ZIP 内避免重名（大小写不敏感）。"""
+    key = path.lower()
+    if key not in used:
+        used.add(key)
+        return path
+    dirname, filename = os.path.split(path)
+    stem, ext = os.path.splitext(filename)
+    n = 2
+    while True:
+        candidate = "%s (%d)%s" % (stem, n, ext)
+        full = (dirname + "/" + candidate) if dirname else candidate
+        if full.lower() not in used:
+            used.add(full.lower())
+            return full
+        n += 1
+
+
+def unique_zip_name(stem):
+    """给压缩包找一个不冲突的文件名，返回 (文件名, 完整路径)。"""
+    candidate = stem
+    n = 2
+    while True:
+        filename = candidate + ".zip"
+        path = os.path.join(ZIP_DIR, filename)
+        if not os.path.exists(path):
+            return filename, path
+        candidate = "%s (%d)" % (stem, n)
+        n += 1
+
+
+def read_meta(zip_name):
+    meta_path = os.path.join(ZIP_DIR, zip_name + ".meta.json")
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def write_meta(zip_name, meta):
+    meta_path = os.path.join(ZIP_DIR, zip_name + ".meta.json")
+    tmp = meta_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, meta_path)
+
+
+def list_zips():
+    items = []
+    try:
+        entries = list(os.scandir(ZIP_DIR))
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not entry.is_file() or not entry.name.lower().endswith(".zip"):
+            continue
+        if entry.name.startswith("."):
+            continue
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+        meta = read_meta(entry.name)
+        items.append({
+            "name": entry.name,
+            "size": st.st_size,
+            "mtime": int(st.st_mtime),
+            "kind": meta.get("kind", "files"),
+            "file_count": meta.get("file_count"),
+            "total_bytes": meta.get("total_bytes"),
+            "created": meta.get("created", st.st_mtime),
+        })
+    items.sort(key=lambda x: x["mtime"], reverse=True)
+    return items
+
+
+def set_status(token, **fields):
+    now = time.time()
+    with STATUS_LOCK:
+        item = UPLOAD_STATUS.get(token) or {}
+        item.update(fields)
+        item["ts"] = now
+        UPLOAD_STATUS[token] = item
+        if len(UPLOAD_STATUS) > 300:
+            for key in [k for k, v in UPLOAD_STATUS.items() if now - v.get("ts", 0) > 3600]:
+                UPLOAD_STATUS.pop(key, None)
+
+
+def get_status(token):
+    with STATUS_LOCK:
+        item = UPLOAD_STATUS.get(token)
+        return dict(item) if item else None
+
+
+def get_lan_ips():
+    ips = set()
+    # UDP connect 不会真的发包，但能取到默认出口网卡地址
+    for target in ("8.8.8.8", "223.5.5.5"):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(0.4)
+            s.connect((target, 80))
+            ip = s.getsockname()[0]
+            s.close()
+            if ip and not ip.startswith("127."):
+                ips.add(ip)
+        except OSError:
+            pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
+                ips.add(ip)
+    except OSError:
+        pass
+    return sorted(ips)
+
+
+def human_size(num):
+    if num is None:
+        return "-"
+    num = float(num)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if num < 1024 or unit == "TB":
+            return ("%.0f %s" if unit == "B" else "%.1f %s") % (num, unit)
+        num /= 1024.0
+    return "-"
+
+
+# --------------------------------------------------------------------------
+# HTTP Handler
+# --------------------------------------------------------------------------
+class FailGuard:
+    """按 IP 记录失败次数，超限锁定；成功后清零"""
+
+    def __init__(self, max_fails=5, lock_seconds=900, window=3600):
+        self.max_fails = max_fails
+        self.lock_seconds = lock_seconds
+        self.window = window
+        self.lock = threading.Lock()
+        self.records = {}   # ip -> {"count": n, "first": ts, "until": ts}
+
+    def _ip(self, handler):
+        for h in ("CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"):
+            v = (handler.headers.get(h) or "").strip()
+            if v:
+                return v.split(",")[0].strip()
+        return handler.client_address[0]
+
+    def locked_for(self, ip):
+        now = time.time()
+        with self.lock:
+            rec = self.records.get(ip)
+            if not rec:
+                return 0
+            if rec.get("until", 0) > now:
+                return int(rec["until"] - now)
+            if now - rec.get("first", 0) > self.window:
+                self.records.pop(ip, None)
+            return 0
+
+    def add_fail(self, ip):
+        now = time.time()
+        with self.lock:
+            rec = self.records.get(ip)
+            if not rec or now - rec.get("first", 0) > self.window:
+                rec = {"count": 0, "first": now, "until": 0}
+            rec["count"] += 1
+            if rec["count"] >= self.max_fails:
+                rec["until"] = now + self.lock_seconds
+                rec["count"] = 0
+                rec["first"] = now
+                print("  [安全] %s 连续失败，锁定 %d 秒" % (ip, self.lock_seconds))
+            self.records[ip] = rec
+            return rec["count"]
+
+    def clear(self, ip):
+        with self.lock:
+            self.records.pop(ip, None)
+
+
+BLACKLIST_PATH = os.path.join(BASE_DIR, "blacklist.json")
+BLACKLIST_LOCK = threading.Lock()
+_BLACKLIST = {}
+try:
+    with open(BLACKLIST_PATH, "r", encoding="utf-8") as _f:
+        _BLACKLIST = json.load(_f) or {}
+    if not isinstance(_BLACKLIST, dict):
+        _BLACKLIST = {}
+except (OSError, ValueError):
+    _BLACKLIST = {}
+
+
+def _save_blacklist():
+    try:
+        with open(BLACKLIST_PATH, "w", encoding="utf-8") as f:
+            json.dump(_BLACKLIST, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+def blacklist_check(device, ip):
+    """返回命中的条目或 None"""
+    with BLACKLIST_LOCK:
+        for key in (device, "ip:" + ip):
+            if not key:
+                continue
+            rec = _BLACKLIST.get(key)
+            if rec:
+                return rec
+    return None
+
+
+def blacklist_add(device, ip, reason, fails=0):
+    now = time.time()
+    entry = {
+        "device": device or "",
+        "ip": ip or "",
+        "reason": reason,
+        "fails": fails,
+        "time": now,
+        "time_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+    }
+    with BLACKLIST_LOCK:
+        if device:
+            _BLACKLIST[device] = entry
+        if ip:
+            _BLACKLIST["ip:" + ip] = entry
+        _save_blacklist()
+    print("  [安全] 已封禁设备 %s / IP %s（%s）" % (device or "-", ip or "-", reason))
+
+
+def blacklist_remove(device):
+    with BLACKLIST_LOCK:
+        removed = []
+        for k in list(_BLACKLIST.keys()):
+            rec = _BLACKLIST[k]
+            if k == device or rec.get("device") == device or rec.get("ip") == device:
+                _BLACKLIST.pop(k, None)
+                removed.append(k)
+        _save_blacklist()
+    return removed
+
+
+DEVICE_FAIL_WINDOW = 600      # 10 分钟内的失败算“连续”
+DEVICE_FAIL_LIMIT = 5         # 连续 5 次 → 永久黑名单
+_DEVICE_FAILS = {}
+_DEVICE_LOCK = threading.Lock()
+
+
+def device_fail(device, ip):
+    """记录一次失败；达到阈值则拉黑，返回是否已拉黑"""
+    if not device:
+        device = "ip:" + ip
+    now = time.time()
+    with _DEVICE_LOCK:
+        rec = _DEVICE_FAILS.get(device)
+        if not rec or now - rec.get("last", 0) > DEVICE_FAIL_WINDOW:
+            rec = {"count": 0, "last": now}
+        rec["count"] += 1
+        rec["last"] = now
+        _DEVICE_FAILS[device] = rec
+        count = rec["count"]
+    if count >= DEVICE_FAIL_LIMIT:
+        if device.startswith("ip:"):
+            blacklist_add("", ip, "连续 %d 次密钥错误（无设备标识）" % count, count)
+        else:
+            blacklist_add(device, "", "连续 %d 次密钥错误" % count, count)
+        with _DEVICE_LOCK:
+            _DEVICE_FAILS.pop(device, None)
+        return True
+    return False
+
+
+def device_clear(device, ip=None):
+    if not device:
+        device = "ip:" + (ip or "")
+    with _DEVICE_LOCK:
+        _DEVICE_FAILS.pop(device, None)
+
+
+ACCESS_GUARD = FailGuard(max_fails=15, lock_seconds=3600)
+
+# --------------------------------------------------------------------------
+# 人机验证（SVG 图形验证码，纯标准库）
+# --------------------------------------------------------------------------
+CAPTCHA_TTL = 180          # 验证码有效期 180 秒
+
+try:
+    from PIL import Image as _PILImage, ImageDraw as _PILDraw, ImageFont as _PILFont, ImageFilter as _PILFilter
+    _HAS_PIL = True
+except Exception:
+    _HAS_PIL = False
+
+_CAPTCHA_FONT_PATH = None
+for _fp in ("/system/fonts/DroidSans-Bold.ttf", "/system/fonts/DroidSans.ttf",
+            "/system/fonts/Roboto-Regular.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"):
+    if os.path.exists(_fp):
+        _CAPTCHA_FONT_PATH = _fp
+        break
+CAPTCHA_LEN = 5
+CAPTCHA_CHARS = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"   # 去掉 0O1Il 等易混字符
+
+_CAPTCHA_LOCK = threading.Lock()
+_CAPTCHA = {}              # token -> (code, expires)
+
+
+def make_captcha():
+    code = "".join(secrets.choice(CAPTCHA_CHARS) for _ in range(CAPTCHA_LEN))
+    token = secrets.token_urlsafe(18)
+    now = time.time()
+    with _CAPTCHA_LOCK:
+        for k in [k for k, v in _CAPTCHA.items() if v[1] < now]:
+            _CAPTCHA.pop(k, None)
+        _CAPTCHA[token] = (code, now + CAPTCHA_TTL)
+    return token, code
+
+
+def captcha_svg(code):
+    W, H = 190, 62
+    rnd = secrets.SystemRandom()
+    p = ['<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d">' % (W, H, W, H)]
+    p.append('<rect width="%d" height="%d" rx="12" fill="#0f1219"/>' % (W, H))
+    # 干扰线
+    for _ in range(4):
+        x1, y1 = rnd.randint(4, W - 4), rnd.randint(4, H - 4)
+        x2, y2 = rnd.randint(4, W - 4), rnd.randint(4, H - 4)
+        p.append('<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="rgb(%d,%d,%d)" stroke-width="1.4" opacity="0.55"/>'
+                 % (x1, y1, x2, y2, rnd.randint(60, 140), rnd.randint(90, 170), rnd.randint(140, 220)))
+    # 噪点
+    for _ in range(26):
+        p.append('<circle cx="%d" cy="%d" r="%.1f" fill="rgb(%d,%d,%d)" opacity="0.5"/>'
+                 % (rnd.randint(2, W - 2), rnd.randint(2, H - 2), rnd.uniform(0.6, 1.8),
+                    rnd.randint(80, 200), rnd.randint(80, 200), rnd.randint(120, 255)))
+    # 字符
+    step = (W - 40) / CAPTCHA_LEN
+    for i, ch in enumerate(code):
+        x = 22 + i * step + rnd.uniform(-4, 4)
+        y = H * 0.68 + rnd.uniform(-6, 6)
+        size = rnd.randint(27, 36)
+        rot = rnd.uniform(-24, 24)
+        color = "rgb(%d,%d,%d)" % (rnd.randint(150, 255), rnd.randint(170, 255), rnd.randint(200, 255))
+        p.append('<text x="%.1f" y="%.1f" font-size="%d" font-family="ui-monospace,Menlo,Consolas,monospace" '
+                 'font-weight="700" fill="%s" transform="rotate(%.1f %.1f %.1f)" opacity="0.94">%s</text>'
+                 % (x, y, size, color, rot, x, y, ch))
+    p.append('</svg>')
+    return "".join(p)
+
+
+def captcha_png(code):
+    """用 Pillow 生成位图验证码；没有 Pillow 时返回 None"""
+    if not _HAS_PIL:
+        return None
+    import io as _io
+    W, H = 200, 66
+    img = _PILImage.new("RGB", (W, H), (16, 19, 27))
+    d = _PILDraw.Draw(img)
+    rnd = secrets.SystemRandom()
+
+    # 干扰线
+    for _ in range(5):
+        d.line([(rnd.randint(2, W - 2), rnd.randint(2, H - 2)),
+                (rnd.randint(2, W - 2), rnd.randint(2, H - 2))],
+               fill=(rnd.randint(50, 120), rnd.randint(70, 150), rnd.randint(110, 200)), width=1)
+    # 噪点
+    for _ in range(140):
+        d.point((rnd.randint(0, W - 1), rnd.randint(0, H - 1)),
+                fill=(rnd.randint(80, 210), rnd.randint(80, 210), rnd.randint(110, 255)))
+
+    # 字体
+    font = None
+    if _CAPTCHA_FONT_PATH:
+        try:
+            font = _PILFont.truetype(_CAPTCHA_FONT_PATH, rnd.randint(34, 42))
+        except Exception:
+            font = None
+    if font is None:
+        try:
+            font = _PILFont.load_default()
+        except Exception:
+            return None
+
+    step = (W - 34) / max(1, len(code))
+    for i, ch in enumerate(code):
+        size = rnd.randint(48, 60)
+        layer = _PILImage.new("RGBA", (size, size), (0, 0, 0, 0))
+        ld = _PILDraw.Draw(layer)
+        color = (rnd.randint(170, 255), rnd.randint(180, 255), rnd.randint(200, 255), 255)
+        try:
+            ld.text((size // 2, size // 2), ch, font=font, fill=color, anchor="mm")
+        except TypeError:
+            ld.text((size // 4, size // 4), ch, font=font, fill=color)
+        layer = layer.rotate(rnd.uniform(-26, 26), resample=_PILImage.BICUBIC)
+        px = int(14 + i * step + rnd.uniform(-3, 3))
+        py = int((H - size) / 2 + rnd.uniform(-5, 5))
+        img.paste(layer, (px, py), layer)
+
+    # 边缘羽化：四周渐变透明，融入容器背景
+    img = img.convert("RGBA")
+    feather = 14
+    alpha = _PILImage.new("L", (W, H), 0)
+    ad = _PILDraw.Draw(alpha)
+    ad.rounded_rectangle([feather // 2, feather // 2, W - feather // 2 - 1, H - feather // 2 - 1],
+                         radius=12, fill=255)
+    alpha = alpha.filter(_PILFilter.GaussianBlur(feather / 2.0))
+    img.putalpha(alpha)
+
+    buf = _io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def verify_captcha(token, answer):
+    if not token:
+        return False
+    with _CAPTCHA_LOCK:
+        rec = _CAPTCHA.pop(token, None)   # 一次性使用
+    if not rec:
+        return False
+    code, exp = rec
+    if time.time() > exp:
+        return False
+    return secrets.compare_digest(code.upper(), (answer or "").strip().upper())
+
+ADMIN_GUARD = FailGuard(max_fails=15, lock_seconds=3600)
+DELETE_GUARD = FailGuard(max_fails=15, lock_seconds=3600)
+
+ACCESS_PUBLIC_EXACT = {"/", "/index.html", "/favicon.ico", "/admin", "/admin.html", "/diag", "/access-login"}
+ACCESS_PUBLIC_PREFIX = ("/static/", "/api/access/", "/api/admin/", "/dl/")
+
+
+def device_id_of(handler):
+    return (handler.headers.get("X-Device-Id", "") or "").strip()[:64]
+
+
+def client_ip_of(handler):
+    return ACCESS_GUARD._ip(handler)
+
+
+def reject_if_blacklisted(handler, path):
+    """被拉黑的设备/ IP 拦截；管理端接口放行，保证能解封"""
+    if path.startswith("/api/admin/"):
+        return False
+    rec = blacklist_check(device_id_of(handler), client_ip_of(handler))
+    if not rec:
+        return False
+    json_response(handler, {
+        "ok": False,
+        "error": "此设备因多次异常尝试已被封禁，如需恢复访问请联系管理员",
+        "code": "blacklisted",
+        "since": rec.get("time_str", ""),
+    }, 403)
+    return True
+
+
+def needs_access(path):
+    if path in ACCESS_PUBLIC_EXACT:
+        return False
+    for pre in ACCESS_PUBLIC_PREFIX:
+        if path.startswith(pre):
+            return False
+    return True
+
+
+# --------------------------------------------------------------------------
+# 活跃设备统计
+#   “活跃”= 最近 ACTIVE_WINDOW_SEC 秒内向本站发过请求的设备。
+#   设备优先用前端带来的 X-Device-Id 区分，没带就退回用 IP。
+#   只存内存，不落盘；重启后从零开始。
+# --------------------------------------------------------------------------
+ACTIVE_WINDOW_SEC = 300
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE = {}  # key -> {"ts": 最后活跃时间, "ip": IP, "ua": UA 摘要}
+
+
+def touch_active(handler):
+    """每个请求调用一次，把该设备/该 IP 的最后活跃时间刷成现在。"""
+    try:
+        dev = device_id_of(handler)
+        ip = client_ip_of(handler)
+        key = dev or ip or "-"
+        ua = (handler.headers.get("User-Agent", "") or "")[:90]
+        now = time.time()
+        with _ACTIVE_LOCK:
+            _ACTIVE[key] = {"ts": now, "ip": ip, "ua": ua}
+            # 有界：超过 400 个就顺手把过期的清掉，防止长期运行无限增长
+            if len(_ACTIVE) > 400:
+                for k in [k for k, v in _ACTIVE.items() if now - v["ts"] > ACTIVE_WINDOW_SEC]:
+                    _ACTIVE.pop(k, None)
+    except Exception:
+        pass
+
+
+def active_snapshot(include_devices=False):
+    """当前活跃设备快照；include_devices=True 时才带明细（含 IP/UA）。"""
+    now = time.time()
+    with _ACTIVE_LOCK:
+        for k in [k for k, v in _ACTIVE.items() if now - v["ts"] > ACTIVE_WINDOW_SEC]:
+            _ACTIVE.pop(k, None)
+        items = sorted(_ACTIVE.items(), key=lambda kv: kv[1]["ts"], reverse=True)
+        data = {"ok": True, "count": len(items), "window_sec": ACTIVE_WINDOW_SEC}
+        if include_devices:
+            data["devices"] = [
+                {"id": k, "ip": v["ip"], "ua": v["ua"], "idle_sec": int(now - v["ts"])}
+                for k, v in items
+            ]
+    return data
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "NBFileStation/" + APP_VERSION
+    timeout = 300
+
+    def setup(self):
+        super().setup()
+        # 每条连接单独放宽发送缓冲：隧道那侧延迟高，缓冲太小会让 TCP 频繁等 ACK。
+        try:
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
+        except OSError:
+            pass
+
+    # ---------------------------- 基础响应 ----------------------------
+    def log_message(self, fmt, *args):
+        try:
+            path = urlsplit(self.path).path
+        except Exception:
+            path = ""
+        if path.startswith("/static/"):
+            return
+        if path == "/api/upload/status":
+            return
+        print("[%s] %s %s" % (time.strftime("%H:%M:%S"), self.client_address[0], fmt % args))
+
+    def send_file(self, path, download_name=None):
+        try:
+            size = os.path.getsize(path)
+            fp = open(path, "rb")
+        except OSError:
+            self.send_error(404, "File not found")
+            return
+
+        content_type = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        if path.endswith((".html", ".css", ".js", ".svg", ".json")):
+            content_type += "; charset=utf-8"
+        if path.endswith(".mp4"):
+            content_type = "video/mp4"
+
+        range_header = self.headers.get("Range", "")
+        start, end = 0, size - 1
+        partial = False
+        if range_header.startswith("bytes=") and "," not in range_header:
+            spec = range_header[6:].strip()
+            try:
+                if spec.startswith("-"):
+                    suffix = int(spec[1:])
+                    if suffix > 0:
+                        start = max(0, size - suffix)
+                        end = size - 1
+                        partial = True
+                elif "-" in spec:
+                    a, b = spec.split("-", 1)
+                    start = int(a)
+                    end = int(b) if b else size - 1
+                    end = min(end, size - 1)
+                    if start >= size:
+                        self.send_response(416)
+                        self.send_header("Content-Range", "bytes */%d" % size)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        fp.close()
+                        return
+                    partial = True
+            except ValueError:
+                start, end, partial = 0, size - 1, False
+        length = max(0, end - start + 1)
+
+        self.send_response(206 if partial else 200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        if partial:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        if download_name:
+            ascii_fallback = download_name.encode("ascii", "replace").decode("ascii")
+            ascii_fallback = ascii_fallback.replace('"', "_").replace("?", "_")
+            self.send_header(
+                "Content-Disposition",
+                'attachment; filename="%s"; filename*=UTF-8\'\'%s'
+                % (ascii_fallback, quote(download_name, safe="")),
+            )
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+        elif path.startswith(os.path.join(STATIC_DIR, "media")):
+            self.send_header("Cache-Control", "public, max-age=86400")
+        else:
+            # HTML / JS / CSS 一律不缓存，避免改版后浏览器拿旧文件
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Expires", "0")
+        self.end_headers()
+
+        if self.command == "HEAD":
+            fp.close()
+            return
+        try:
+            fp.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = fp.read(min(1048576, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+            pass
+        finally:
+            fp.close()
+
+    # ---------------------------- GET ----------------------------
+    def do_GET(self):
+        parsed = urlsplit(self.path)
+        path = unquote(parsed.path)
+
+        if reject_if_blacklisted(self, path):
+            return
+        touch_active(self)
+        if path == "/diag":
+            if not DIAG_ENABLED:
+                # 诊断页会露出验证码答案，公网下必须当它不存在。
+                self.send_error(404, "Not Found")
+                return
+            token, code = make_captcha()
+            html = """<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>诊断页</title></head>
+<body style="background:#0f1219;color:#cfe;font-family:monospace;padding:16px">
+<h3>验证码诊断</h3>
+<p>token: <code>%s</code></p>
+<p>正确字符: <code style="color:#7f7">%s</code>（仅诊断用）</p>
+<hr>
+<p>1) 直接 img 标签：</p>
+<img id="i1" src="/api/captcha.png?token=%s" style="border:1px solid #333;background:#000;width:200px;height:66px">
+<p id="s1">加载状态：等待中…</p>
+<hr>
+<p>2) 单独打开图片地址：</p>
+<a style="color:#7cf" href="/api/captcha.png?token=%s">/api/captcha.png?token=%s</a>
+<hr>
+<p id="ua" style="font-size:12px;color:#789"></p>
+<script>
+var i1=document.getElementById('i1'), s1=document.getElementById('s1');
+i1.onload=function(){ s1.textContent='加载状态：成功 ('+i1.naturalWidth+'x'+i1.naturalHeight+')'; s1.style.color='#7f7'; };
+i1.onerror=function(){ s1.textContent='加载状态：失败'; s1.style.color='#f77'; };
+setTimeout(function(){ if(s1.textContent.indexOf('等待')>=0){ s1.textContent='加载状态：超时（10 秒无响应）'; s1.style.color='#fa0'; } }, 10000);
+document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
+</script>
+</body></html>""" % (token, code, token, token, token)
+            data = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if path == "/api/captcha":
+            token, code = make_captcha()
+            body = json.dumps({"ok": True, "token": token}, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/api/captcha.png":
+            qs = parse_qs(parsed.query)
+            token = (qs.get("token") or [""])[0]
+            code = None
+            with _CAPTCHA_LOCK:
+                rec = _CAPTCHA.get(token)
+                if rec and rec[1] > time.time():
+                    code = rec[0]
+            data_png = captcha_png(code) if code else None
+            if not data_png:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(data_png)))
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.end_headers()
+            self.wfile.write(data_png)
+            return
+        if path == "/api/captcha.svg":
+            qs = parse_qs(parsed.query)
+            token = (qs.get("token") or [""])[0]
+            code = None
+            with _CAPTCHA_LOCK:
+                rec = _CAPTCHA.get(token)
+                if rec and rec[1] > time.time():
+                    code = rec[0]
+            if not code:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            svg = captcha_svg(code).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+            self.send_header("Content-Length", str(len(svg)))
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.end_headers()
+            self.wfile.write(svg)
+            return
+        if path == "/api/access/state":
+            _k, win, left = refresh_access_key()
+            json_response(self, {"ok": True, "window": win, "expires_in": left})
+            return
+        if path == "/api/access/status":
+            ok = check_access_token(access_token_from_headers(self.headers))
+            json_response(self, {"ok": True, "authorized": ok})
+            return
+        if path == "/api/tool-version":
+            # 公开接口：客户端启动时用来检查有没有新版本
+            json_response(self, tool_version_info())
+            return
+        if path == "/api/active":            # 公开只返回数量（谁都能看到“几个人在线”）；带有效访问令牌才给设备明细，
+            # 否则等于把别人的 IP 和 UA 挂在公网上。
+            authorized = check_access_token(access_token_from_headers(self.headers))
+            json_response(self, active_snapshot(include_devices=authorized))
+            return
+        if needs_access(path) and not check_access_token(access_token_from_headers(self.headers)):
+            json_response(self, {"ok": False, "error": "需要访问密钥", "code": "need_access"}, 401)
+            return
+
+        if path == "/" or path == "/index.html":
+            # 服务端直接注入验证码 token 与图片，不依赖前端 JS
+            cap_token, cap_code = make_captcha()
+            try:
+                with open(os.path.join(STATIC_DIR, "index.html"), "r", encoding="utf-8") as f:
+                    html = f.read()
+                html = html.replace("__CAPTCHA_TOKEN__", cap_token)
+                html = html.replace("__CAPTCHA_URL__", "%s&t=%d" % (cap_token, int(time.time())))
+                qs0 = parse_qs(parsed.query)
+                err = (qs0.get("e") or [""])[0]
+                err_map = {"captcha": "人机验证未通过，请重新输入图中字符",
+                           "key": "访问密钥不正确，请核对管理端显示的当天密钥"}
+                html = html.replace("__GATE_ERROR__", err_map.get(err, ""))
+            except OSError:
+                self.send_error(500)
+                return
+            data = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if path == "/favicon.ico":
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path == "/admin" or path == "/admin.html":
+            self.send_file(os.path.join(STATIC_DIR, "admin.html"))
+            return
+        if path == "/api/admin/state":
+            _k, win, left = refresh_key()
+            json_response(self, {"ok": True, "window": win, "expires_in": left})
+            return
+        if path == "/api/admin/key":
+            auth = self.headers.get("Authorization", "")
+            token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+            if not check_admin_token(token):
+                json_response(self, {"ok": False, "error": "未登录或登录已过期"}, 401)
+                return
+            _k, win, left = refresh_key()
+            ak, awin, aleft = refresh_access_key()
+            json_response(self, {
+                "ok": True,
+                "key": _k, "window": win, "expires_in": left,
+                "access_key": ak, "access_window": awin, "access_expires_in": aleft,
+            })
+            return
+        if path == "/api/admin/access-key":
+            auth = self.headers.get("Authorization", "")
+            token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+            if not check_admin_token(token):
+                json_response(self, {"ok": False, "error": "未登录或登录已过期"}, 401)
+                return
+            json_response(self, {"ok": True, "access_key": get_access_key(), "fixed": True})
+            return
+        if path == "/api/admin/blacklist":
+            auth = self.headers.get("Authorization", "")
+            token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+            if not check_admin_token(token):
+                json_response(self, {"ok": False, "error": "未登录"}, 401)
+                return
+            with BLACKLIST_LOCK:
+                items = [dict(k=k, **v) for k, v in _BLACKLIST.items()]
+            items.sort(key=lambda x: x.get("time", 0), reverse=True)
+            json_response(self, {"ok": True, "items": items, "count": len(items)})
+            return
+        if path == "/api/dl-link":
+            # 生成 30 分钟有效的下载直链（需要站内登录；链接本身可脱离 Cookie 使用）
+            qs1 = parse_qs(parsed.query)
+            want = (qs1.get("name") or [""])[0]
+            if not want or "/" in want or "\\" in want or not want.lower().endswith(".zip"):
+                json_response(self, {"ok": False, "error": "文件名不合法"}, 400)
+                return
+            full = os.path.realpath(os.path.join(ZIP_DIR, want))
+            if os.path.dirname(full) != os.path.realpath(ZIP_DIR) or not os.path.isfile(full):
+                json_response(self, {"ok": False, "error": "文件不存在"}, 404)
+                return
+            tok = make_dl_token(want)
+            json_response(self, {
+                "ok": True,
+                "url": "/dl/%s/%s" % (tok, quote(want)),
+                "name": want,
+                "expires_in": DL_LINK_TTL,
+            })
+            return
+        if path == "/api/zip-list":
+            qsz = parse_qs(parsed.query)
+            zname = (qsz.get("name") or [""])[0]
+            data = zip_entry_list(zname)
+            if data is None:
+                json_response(self, {"ok": False, "error": "压缩包不存在或已损坏"}, 404)
+            else:
+                data["ok"] = True
+                json_response(self, data)
+            return
+        if path == "/api/zip-media":
+            # 预览用的降质文件（视频 480p / 图片缩到 1600 / 音频 96k），走缓存
+            qsm = parse_qs(parsed.query)
+            zname = (qsm.get("name") or [""])[0]
+            entry = (qsm.get("entry") or [""])[0]
+            kind = preview_kind(entry)
+            if kind not in ("video", "audio", "image"):
+                json_response(self, {"ok": False, "error": "这个类型不支持降质预览"}, 400)
+                return
+            try:
+                fp = build_preview(zname, entry, kind)
+            except Exception as exc:
+                json_response(self, {"ok": False, "error": str(exc)}, 500)
+                return
+            self.send_file(fp)
+            return
+        if path == "/api/zip-file":
+            qsz = parse_qs(parsed.query)
+            zname = (qsz.get("name") or [""])[0]
+            entry = (qsz.get("entry") or [""])[0]
+            zfull = safe_zip_path(zname)
+            if not zfull or not entry:
+                self.send_error(404)
+                return
+            try:
+                zf = zipfile.ZipFile(zfull)
+                info = zf.getinfo(entry)
+            except (KeyError, OSError, zipfile.BadZipFile):
+                self.send_error(404)
+                return
+            size = info.file_size
+            if size > PREVIEW_MAX_BYTES:
+                try:
+                    zf.close()
+                except Exception:
+                    pass
+                json_response(self, {"ok": False, "error": "这个文件太大，请直接下载"}, 413)
+                return
+            kind = preview_kind(entry)
+            ctype = _PREVIEW_MIME.get(kind)
+            if not ctype:
+                ext = os.path.splitext(entry)[1].lower()
+                ctype = mimetypes.guess_type("x" + ext)[0] or "application/octet-stream"
+            start, end = 0, size - 1
+            partial = False
+            rh = self.headers.get("Range", "")
+            if rh.startswith("bytes=") and "," not in rh:
+                spec = rh[6:].strip()
+                try:
+                    if spec.startswith("-"):
+                        suffix = int(spec[1:])
+                        if suffix > 0:
+                            start = max(0, size - suffix)
+                            partial = True
+                    elif "-" in spec:
+                        a, b = spec.split("-", 1)
+                        start = int(a)
+                        end = int(b) if b else size - 1
+                        end = min(end, size - 1)
+                        partial = True
+                except ValueError:
+                    start, end, partial = 0, size - 1, False
+            length = max(0, end - start + 1)
+            self.send_response(206 if partial else 200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(length))
+            self.send_header("Accept-Ranges", "bytes")
+            if partial:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                src = zf.open(info)
+                if start > 0:
+                    src.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = src.read(min(262144, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+                src.close()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                try:
+                    zf.close()
+                except Exception:
+                    pass
+            return
+        if path == "/api/list":
+            items = list_zips()
+            json_response(self, {
+                "ok": True,
+                "items": items,
+                "count": len(items),
+                "total_size": sum(i["size"] for i in items),
+            })
+            return
+        if path == "/api/info":
+            port = self.server.server_address[1]
+            urls = ["http://%s:%d" % (ip, port) for ip in get_lan_ips()]
+            json_response(self, {
+                "ok": True,
+                "version": APP_VERSION,
+                "hostname": socket.gethostname(),
+                "port": port,
+                "lan_urls": urls,
+                "max_upload": MAX_UPLOAD,
+                "count": len(list_zips()),
+                "data_dir": ZIP_DIR,
+            })
+            return
+        if path == "/api/upload/status":
+            qs = parse_qs(parsed.query)
+            token = (qs.get("token") or [""])[0]
+            status = get_status(token) if re.match(r"^[A-Za-z0-9_-]{8,64}$", token) else None
+            if not status:
+                json_response(self, {"ok": False, "error": "任务不存在或已过期"}, 404)
+                return
+            json_response(self, {"ok": True, **status})
+            return
+        if path.startswith("/dl/"):
+            # 带签名的下载直链：给多线程下载器用，不需要 Cookie
+            rest = path[len("/dl/"):]
+            tok, sep, name = rest.partition("/")
+            if not sep or not name:
+                self.send_error(404)
+                return
+            if not name.lower().endswith(".zip") or "/" in name or "\\" in name:
+                self.send_error(404)
+                return
+            if not check_dl_token(tok, name):
+                # 注意：状态行只能是 latin-1，中文放这里会抛 UnicodeEncodeError 并直接断连
+                self.send_error(403, "Link expired or invalid")
+                return
+            full = os.path.realpath(os.path.join(ZIP_DIR, name))
+            if os.path.dirname(full) != os.path.realpath(ZIP_DIR) or not os.path.isfile(full):
+                self.send_error(404)
+                return
+            self.send_file(full, download_name=name)
+            return
+        if path.startswith("/download/"):
+            name = path[len("/download/"):]
+            if not name or "/" in name or "\\" in name or not name.lower().endswith(".zip"):
+                self.send_error(404)
+                return
+            full = os.path.realpath(os.path.join(ZIP_DIR, name))
+            if os.path.dirname(full) != os.path.realpath(ZIP_DIR) or not os.path.isfile(full):
+                self.send_error(404)
+                return
+            self.send_file(full, download_name=name)
+            return
+        if path.startswith("/static/"):
+            rel = path[len("/static/"):]
+            full = os.path.realpath(os.path.join(STATIC_DIR, rel))
+            root = os.path.realpath(STATIC_DIR)
+            if full != root and not full.startswith(root + os.sep):
+                self.send_error(403)
+                return
+            if not os.path.isfile(full):
+                self.send_error(404)
+                return
+            self.send_file(full)
+            return
+
+        self.send_error(404, "Not found")
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    # ---------------------------- POST ----------------------------
+    def do_POST(self):
+        parsed = urlsplit(self.path)
+        path = parsed.path
+        if path == "/access-login":
+            self.handle_login_form()
+            return
+        if reject_if_blacklisted(self, path):
+            return
+        touch_active(self)
+        if path == "/api/access/verify":
+            self.handle_access_verify()
+            return
+        if needs_access(path) and not check_access_token(access_token_from_headers(self.headers)):
+            json_response(self, {"ok": False, "error": "需要访问密钥", "code": "need_access"}, 401)
+            return
+        if path == "/api/upload":
+            self.handle_upload()
+        elif path == "/api/delete":
+            self.handle_delete()
+        elif path == "/api/admin/login":
+            self.handle_admin_login()
+        elif path == "/api/admin/blacklist/remove":
+            self.handle_blacklist_remove()
+        elif path == "/api/admin/access-key":
+            self.handle_set_access_key()
+        else:
+            self.send_error(404, "Not found")
+
+    def read_json_body(self, limit=1024 * 1024):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > limit:
+            raise ValueError("请求体无效")
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def handle_login_form(self):
+        """纯表单登录：验证码 + 访问密钥，不依赖前端 JS"""
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            length = 0
+        raw = self.rfile.read(min(length, 65536)) if length else b""
+        form = parse_qs(raw.decode("utf-8", "replace"))
+        token = (form.get("captcha_token") or [""])[0]
+        answer = (form.get("captcha_answer") or [""])[0]
+        key = (form.get("access_key") or [""])[0].strip()
+
+        if not verify_captcha(token, answer):
+            self.redirect_with_error("captcha")
+            return
+        cur_key, _win, _left = refresh_access_key()
+        if not key or not secrets.compare_digest(key, cur_key):
+            device_fail(device_id_of(self), client_ip_of(self))
+            self.redirect_with_error("key")
+            return
+        tok = issue_access_token()
+        self.send_response(302)
+        self.send_header("Location", "/")
+        self.send_header("Set-Cookie", "nb_access=%s; Path=/; Max-Age=%d; SameSite=Lax" % (tok, ACCESS_KEY_TTL))
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def redirect_with_error(self, code):
+        self.send_response(302)
+        self.send_header("Location", "/?e=" + code)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def handle_access_verify(self):
+        try:
+            data = self.read_json_body()
+            key_hash = str(data.get("key_hash", "")).strip().lower()
+            window = data.get("window", None)
+        except (ValueError, json.JSONDecodeError):
+            json_response(self, {"ok": False, "error": "请求格式不正确"}, 400)
+            return
+        ip = ACCESS_GUARD._ip(self)
+        locked = ACCESS_GUARD.locked_for(ip)
+        if locked > 0:
+            json_response(self, {"ok": False, "error": "尝试次数过多，请 %d 分钟后再试" % max(1, locked // 60),
+                                 "code": "locked", "retry_after": locked}, 429)
+            return
+        cap_token = str(data.get("captcha_token", "")).strip()
+        cap_answer = str(data.get("captcha_answer", "")).strip()
+        if not verify_captcha(cap_token, cap_answer):
+            json_response(self, {"ok": False, "error": "人机验证未通过，请重新输入图片中的字符",
+                                 "code": "bad_captcha"}, 400)
+            return
+        key, cur_win, left = refresh_access_key()
+        ok = False
+        try:
+            win = int(window)
+        except (TypeError, ValueError):
+            win = -1
+        if key_hash and win == cur_win:
+            ok = secrets.compare_digest(key_hash, expected_access_hash(key, win))
+        if not ok:
+            n = ACCESS_GUARD.add_fail(ip)
+            blocked = device_fail(device_id_of(self), ip)
+            time.sleep(min(2.0, 0.4 * (n + 1)))
+            if blocked:
+                json_response(self, {"ok": False, "code": "blacklisted",
+                                     "error": "此设备因多次异常尝试已被封禁，如需恢复访问请联系管理员"}, 403)
+                return
+            json_response(self, {"ok": False, "error": "访问密钥错误或已过期", "code": "bad_access"}, 401)
+            return
+        ACCESS_GUARD.clear(ip)
+        device_clear(device_id_of(self), ip)
+        token = issue_access_token()
+        body = json.dumps({"ok": True, "ttl": ACCESS_KEY_TTL}, ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Set-Cookie",
+                         "nb_access=%s; Path=/; Max-Age=%d; SameSite=Lax" % (token, ACCESS_KEY_TTL))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def handle_blacklist_remove(self):
+        auth = self.headers.get("Authorization", "")
+        token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        if not check_admin_token(token):
+            json_response(self, {"ok": False, "error": "未登录"}, 401)
+            return
+        try:
+            data = self.read_json_body()
+            target = str(data.get("device", "")).strip()
+        except (ValueError, json.JSONDecodeError):
+            json_response(self, {"ok": False, "error": "请求格式不正确"}, 400)
+            return
+        if not target:
+            json_response(self, {"ok": False, "error": "缺少设备标识"}, 400)
+            return
+        removed = blacklist_remove(target)
+        print("  [安全] 管理员解封 %s（移除 %d 条）" % (target, len(removed)))
+        json_response(self, {"ok": True, "removed": removed, "count": len(removed)})
+
+    def handle_set_access_key(self):
+        """管理端修改访问密钥（6 位数字）。改完旧密钥立即失效。"""
+        auth = self.headers.get("Authorization", "")
+        token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        if not check_admin_token(token):
+            json_response(self, {"ok": False, "error": "未登录"}, 401)
+            return
+        try:
+            data = self.read_json_body()
+        except (ValueError, json.JSONDecodeError):
+            json_response(self, {"ok": False, "error": "请求格式不正确"}, 400)
+            return
+        try:
+            new_key = set_access_key(data.get("access_key", ""))
+        except ValueError as exc:
+            json_response(self, {"ok": False, "error": str(exc)}, 400)
+            return
+        except OSError as exc:
+            json_response(self, {"ok": False, "error": "写入 config.json 失败：%s" % exc}, 500)
+            return
+        print("  [安全] 管理员修改了访问密钥")
+        json_response(self, {"ok": True, "access_key": new_key, "fixed": True})
+
+    def handle_admin_login(self):
+        try:
+            data = self.read_json_body()
+            pwd = str(data.get("password", ""))
+        except (ValueError, json.JSONDecodeError):
+            json_response(self, {"ok": False, "error": "请求格式不正确"}, 400)
+            return
+        ip = ADMIN_GUARD._ip(self)
+        locked = ADMIN_GUARD.locked_for(ip)
+        if locked > 0:
+            json_response(self, {"ok": False, "error": "尝试次数过多，请 %d 分钟后再试" % max(1, locked // 60),
+                                 "code": "locked", "retry_after": locked}, 429)
+            return
+        if not ADMIN_PASSWORD or not secrets.compare_digest(pwd, ADMIN_PASSWORD):
+            ADMIN_GUARD.add_fail(ip)
+            device_fail(device_id_of(self), ip)
+            time.sleep(0.6)
+            json_response(self, {"ok": False, "error": "口令错误"}, 403)
+            return
+        ADMIN_GUARD.clear(ip)
+        token = issue_admin_token()
+        json_response(self, {"ok": True, "token": token, "ttl": ADMIN_TOKEN_TTL})
+
+    def handle_delete(self):
+        try:
+            data = self.read_json_body()
+            name = str(data.get("name", ""))
+            key_hash = str(data.get("key_hash", "")).strip().lower()
+            window = data.get("window", None)
+        except (ValueError, json.JSONDecodeError):
+            json_response(self, {"ok": False, "error": "请求格式不正确"}, 400)
+            return
+
+        # 先验证删除密钥（前端传的是 sha256(key:window)）
+        key, cur_window, left = refresh_key()
+        ok_key = False
+        try:
+            win = int(window)
+        except (TypeError, ValueError):
+            win = -1
+        if key_hash and win == cur_window:
+            ok_key = secrets.compare_digest(key_hash, expected_key_hash(key, win))
+        if not ok_key:
+            dip = DELETE_GUARD._ip(self)
+            if DELETE_GUARD.locked_for(dip) > 0:
+                json_response(self, {"ok": False, "error": "尝试次数过多，请稍后再试", "code": "locked"}, 429)
+                return
+            DELETE_GUARD.add_fail(dip)
+            json_response(self, {
+                "ok": False,
+                "error": "删除密钥无效或已过期，请向管理员索取当前密钥",
+                "code": "bad_key",
+                "expires_in": left,
+            }, 403)
+            return
+        DELETE_GUARD.clear(DELETE_GUARD._ip(self))
+        if not name or "/" in name or "\\" in name or not name.lower().endswith(".zip"):
+            json_response(self, {"ok": False, "error": "文件名不合法"}, 400)
+            return
+        full = os.path.realpath(os.path.join(ZIP_DIR, name))
+        if os.path.dirname(full) != os.path.realpath(ZIP_DIR) or not os.path.isfile(full):
+            json_response(self, {"ok": False, "error": "文件不存在"}, 404)
+            return
+        with ZIP_LOCK:
+            try:
+                os.remove(full)
+                meta = full + ".meta.json"
+                if os.path.isfile(meta):
+                    os.remove(meta)
+            except OSError as exc:
+                json_response(self, {"ok": False, "error": "删除失败：%s" % exc}, 500)
+                return
+        print("  已删除：%s" % name)
+        json_response(self, {"ok": True, "name": name})
+
+    def handle_upload(self):
+        started = time.time()
+        try:
+            length = int(self.headers.get("Content-Length", "-1"))
+        except ValueError:
+            length = -1
+        if length < 0:
+            self.send_response(411)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if length > MAX_UPLOAD:
+            self.close_connection = True
+            json_response(self, {
+                "ok": False,
+                "error": "文件太大，单次最多 %s" % human_size(MAX_UPLOAD),
+            }, 413)
+            return
+        if cgi is None:
+            json_response(self, {
+                "ok": False,
+                "error": "当前 Python 缺少 cgi 模块（3.13+ 已移除），请用 3.12 运行，或把 cgi.py 放到程序目录"
+            }, 500)
+            return
+        ctype = self.headers.get("Content-Type", "")
+        if "multipart/form-data" not in ctype:
+            json_response(self, {"ok": False, "error": "必须使用 multipart/form-data 上传"}, 400)
+            return
+
+        token = ""
+        form = None
+        file_parts = []
+        tmp_zip = None
+        try:
+            env = {
+                "REQUEST_METHOD": "POST",
+                "CONTENT_TYPE": ctype,
+                "CONTENT_LENGTH": str(length),
+            }
+            form = cgi.FieldStorage(
+                fp=self.rfile,
+                headers=self.headers,
+                environ=env,
+                keep_blank_values=True,
+            )
+            form = form  # 解析 multipart（FieldStorage 懒解析，通过 keys() 触发）
+            _ = form.keys()
+
+            def field(name, default=""):
+                if name not in form:
+                    return default
+                item = form[name]
+                if isinstance(item, list):
+                    item = item[0]
+                if getattr(item, "file", None) is not None and getattr(item, "filename", None):
+                    return default
+                value = item.value
+                if isinstance(value, bytes):
+                    return value.decode("utf-8", "replace")
+                return str(value)
+
+            token = (field("token") or "").strip()
+            if not re.match(r"^[A-Za-z0-9_-]{8,64}$", token):
+                token = uuid.uuid4().hex
+            set_status(token, phase="receiving", percent=-1, started=started, name="")
+
+            requested_name = field("name") or ""
+            kind = field("kind") or "files"
+            if kind not in ("files", "folder"):
+                kind = "files"
+            try:
+                manifest = json.loads(field("manifest") or "[]")
+                if not isinstance(manifest, list):
+                    manifest = []
+            except json.JSONDecodeError:
+                manifest = []
+            try:
+                dirs_in = json.loads(field("dirs") or "[]")
+                if not isinstance(dirs_in, list):
+                    dirs_in = []
+            except json.JSONDecodeError:
+                dirs_in = []
+
+            if form.list:
+                file_parts = [
+                    p for p in form.list
+                    if getattr(p, "file", None) is not None and getattr(p, "filename", None)
+                ]
+            if not file_parts:
+                set_status(token, phase="error", percent=0, error="没有收到文件")
+                json_response(self, {"ok": False, "error": "没有收到文件"}, 400)
+                return
+
+            # 浏览器给出的相对路径清单（与文件部件顺序一致）
+            raw_paths = []
+            if len(manifest) == len(file_parts):
+                for item in manifest:
+                    raw_paths.append(str(item.get("path", "")) if isinstance(item, dict) else "")
+            if not raw_paths or not all(raw_paths):
+                raw_paths = [
+                    getattr(p, "filename", "") or ("file_%d" % (i + 1))
+                    for i, p in enumerate(file_parts)
+                ]
+
+            safe_paths = []
+            for raw_path in raw_paths:
+                try:
+                    safe_paths.append(sanitize_relative_path(raw_path))
+                except ValueError as exc:
+                    set_status(token, phase="error", percent=0, error=str(exc))
+                    json_response(self, {"ok": False, "error": "文件名不合法：%s" % raw_path}, 400)
+                    return
+
+            zip_stem = clean_zip_stem(requested_name)
+            if not zip_stem:
+                zip_stem = clean_zip_stem(os.path.splitext(os.path.basename(safe_paths[0]))[0])
+            set_status(token, phase="packing", percent=0, name=zip_stem)
+
+            sizes = []
+            for i, part in enumerate(file_parts):
+                try:
+                    manifest_size = int(manifest[i].get("size", 0)) if len(manifest) == len(file_parts) else 0
+                except (ValueError, TypeError, AttributeError):
+                    manifest_size = 0
+                sizes.append(max(0, manifest_size))
+            total_bytes = sum(sizes)
+
+            used = set()
+            entries = []  # (arcname, part)
+            root_dirs = []
+
+            if kind == "folder":
+                roots = {p.split("/", 1)[0] for p in safe_paths}
+                single_root = len(roots) == 1
+
+                def map_folder(path):
+                    parts = path.split("/")
+                    if single_root and len(parts) >= 1:
+                        return "/".join([zip_stem] + parts[1:])
+                    return "/".join([zip_stem] + parts)
+
+                for path, part in zip(safe_paths, file_parts):
+                    arc = map_folder(path)
+                    entries.append((unique_path(arc, used), part))
+                if single_root:
+                    root_dirs.append(zip_stem + "/")
+                else:
+                    root_dirs.append(zip_stem + "/")
+                for d in dirs_in:
+                    if not isinstance(d, str):
+                        continue
+                    try:
+                        safe_d = sanitize_relative_path(d)
+                    except ValueError:
+                        continue
+                    root_dirs.append(unique_path(map_folder(safe_d) + "/", used))
+            else:
+                if len(safe_paths) == 1:
+                    original = safe_paths[0].split("/")[-1]
+                    ext = os.path.splitext(original)[1]
+                    if ext and zip_stem.lower().endswith(ext.lower()):
+                        inner = zip_stem
+                        zip_stem = zip_stem[: -len(ext)] or zip_stem
+                    else:
+                        inner = zip_stem + ext
+                    entries.append((unique_path(inner, used), file_parts[0]))
+                else:
+                    for path, part in zip(safe_paths, file_parts):
+                        arc = path.split("/")[-1]
+                        entries.append((unique_path(arc, used), part))
+
+            zip_stem = clean_zip_stem(zip_stem)
+            with ZIP_LOCK:
+                final_name, final_path = unique_zip_name(zip_stem)
+            tmp_zip = os.path.join(TMP_DIR, "build_%s.zip" % uuid.uuid4().hex)
+
+            written = 0
+            now_date = time.localtime()[:6]
+            with zipfile.ZipFile(tmp_zip, "w", allowZip64=True) as zf:
+                for dir_name in root_dirs:
+                    dir_name = dir_name.rstrip("/") + "/"
+                    zi = zipfile.ZipInfo(dir_name, date_time=now_date)
+                    zi.external_attr = (0o40775 << 16) | 0x10
+                    zi.compress_type = zipfile.ZIP_STORED
+                    zf.writestr(zi, b"")
+                for index, (arcname, part) in enumerate(entries):
+                    ext = os.path.splitext(arcname)[1].lower()
+                    zi = zipfile.ZipInfo(arcname, date_time=now_date)
+                    zi.external_attr = (0o100644 << 16)
+                    zi.compress_type = zipfile.ZIP_STORED if ext in STORE_EXTS else zipfile.ZIP_DEFLATED
+                    part.file.seek(0)
+                    with zf.open(zi, "w", force_zip64=True) as dest:
+                        while True:
+                            chunk = part.file.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            dest.write(chunk)
+                            written += len(chunk)
+                            if total_bytes > 0 and index % 3 == 0:
+                                set_status(token, phase="packing",
+                                           percent=min(99, int(written * 100 / total_bytes)))
+                    if total_bytes <= 0:
+                        set_status(token, phase="packing", percent=-1)
+
+            if not os.path.isfile(tmp_zip) or os.path.getsize(tmp_zip) == 0:
+                raise OSError("ZIP 文件创建失败")
+
+            with ZIP_LOCK:
+                final_name, final_path = unique_zip_name(zip_stem)
+                os.replace(tmp_zip, final_path)
+                tmp_zip = None
+                meta = {
+                    "name": final_name,
+                    "kind": kind,
+                    "file_count": len(entries),
+                    "dir_count": len(root_dirs),
+                    "total_bytes": total_bytes,
+                    "created": time.time(),
+                    "requested_name": requested_name,
+                }
+                write_meta(final_name, meta)
+
+            size = os.path.getsize(final_path)
+            set_status(token, phase="done", percent=100, name=final_name, size=size,
+                       file_count=len(entries))
+            print("  已上传：%s  (%d 个文件, %s, 用时 %.1fs)"
+                  % (final_name, len(entries), human_size(size), time.time() - started))
+            json_response(self, {
+                "ok": True,
+                "name": final_name,
+                "size": size,
+                "file_count": len(entries),
+                "kind": kind,
+                "elapsed": round(time.time() - started, 1),
+            })
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+            set_status(token, phase="error", percent=0, error="连接已断开")
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            set_status(token, phase="error", percent=0, error="服务器处理失败")
+            try:
+                json_response(self, {"ok": False, "error": "上传失败：%s" % exc}, 500)
+            except Exception:
+                pass
+        finally:
+            if tmp_zip and os.path.isfile(tmp_zip):
+                try:
+                    os.remove(tmp_zip)
+                except OSError:
+                    pass
+            for part in file_parts:
+                try:
+                    part.file.close()
+                except Exception:
+                    pass
+            if form is not None:
+                try:
+                    if getattr(form, "file", None):
+                        form.file.close()
+                except Exception:
+                    pass
+
+    # 兼容 100-continue
+    def handle_expect_100(self):
+        self.send_response_only(100)
+        self.end_headers()
+        return True
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    block_on_close = False
+    # 默认 backlog 只有 5：走隧道时多线程下载器会一口气建立十几条连接，
+    # 握手排队就会被丢掉，表现为「莫名其妙很慢/失败」。抬高到 128。
+    request_queue_size = 128
+
+    def server_bind(self):
+        # 接收缓冲加大，减少高延迟链路（隧道）下的拥塞退让
+        try:
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+        except OSError:
+            pass
+        super().server_bind()
+
+    def handle_error(self, request, client_address):
+        """客户端中途断开（取消下载、关页面、网络抖动）不是服务端故障。
+
+        默认实现会打印整段 traceback，公网访问下只要有人中途取消一个大文件，
+        stderr 就被刷屏，真正的问题反而被淹没。这类异常直接吞掉。
+        """
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+
+class _TeeStream:
+    """把输出同时写到控制台和文件，控制台编码出错也不影响文件。"""
+
+    def __init__(self, stream, path):
+        self._stream = stream
+        self._file = open(path, "a", encoding="utf-8", buffering=1, errors="replace")
+
+    def write(self, text):
+        try:
+            self._stream.write(text)
+        except Exception:
+            pass
+        try:
+            self._file.write(text)
+        except Exception:
+            pass
+        return len(text)
+
+    def flush(self):
+        for f in (self._stream, self._file):
+            try:
+                f.flush()
+            except Exception:
+                pass
+
+    def isatty(self):
+        try:
+            return self._stream.isatty()
+        except Exception:
+            return False
+
+    def fileno(self):
+        return self._stream.fileno()
+
+
+def setup_file_log():
+    """启动时把标准输出/错误同时落盘，BAT 窗口关了也还能看日志。"""
+    path = os.path.join(DATA_DIR, "server.out.log")
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        if os.path.isfile(path) and os.path.getsize(path) > 8 * 1024 * 1024:
+            try:
+                os.replace(path, path + ".1")
+            except OSError:
+                pass
+        sys.stdout = _TeeStream(sys.stdout, path)
+        sys.stderr = _TeeStream(sys.stderr, path)
+    except OSError:
+        pass
+
+
+def main():
+    setup_file_log()
+    import argparse
+    parser = argparse.ArgumentParser(description="NB 文件站 - 局域网 ZIP 上传下载")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="监听端口（默认 8000）")
+    parser.add_argument("--no-open", action="store_true", help="启动后不自动打开浏览器")
+    args = parser.parse_args()
+
+    httpd = None
+    port = args.port
+    for candidate in range(args.port, args.port + 30):
+        try:
+            httpd = Server(("0.0.0.0", candidate), Handler)
+            port = candidate
+            break
+        except OSError:
+            continue
+    if httpd is None:
+        print("端口 %d - %d 都被占用，无法启动。" % (args.port, args.port + 29))
+        sys.exit(1)
+
+    threading.Thread(target=key_rotator, daemon=True).start()
+    load_access_tokens()   # 恢复重启前的登录状态，别让所有人重新输密钥
+    key, win, left = refresh_key()
+    akey, awin, aleft = refresh_access_key()
+
+    lan_urls = ["http://%s:%d" % (ip, port) for ip in get_lan_ips()]
+    local_url = "http://127.0.0.1:%d" % port
+    print("")
+    print("  ============================================")
+    print("   公网文件站 已启动")
+    print("  ============================================")
+    print("   本机访问 : %s" % local_url)
+    for url in lan_urls:
+        print("   内网地址 : %s" % url)
+    if not lan_urls:
+        print("   内网地址 : 未检测到内网 IP")
+    print("   管理端   : %s/admin" % local_url)
+    print("   管理员口令: %s" % ADMIN_PASSWORD)
+    print("   删除密钥 : %s（每 %d 秒自动更换）" % (key, DELETE_KEY_TTL))
+    print("   访问密钥 : %s（固定，可在管理端修改）" % akey)
+    print("   人机验证 : 已开启（5 位字符，180 秒有效，%s）" % ("PNG 位图" if _HAS_PIL else "SVG 矢量"))
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+    print("   保存位置 : %s" % ZIP_DIR)
+    print("   单次上限 : %s" % human_size(MAX_UPLOAD))
+    print("   关闭服务 : 按 Ctrl+C")
+    print("")
+    if not args.no_open:
+        import webbrowser
+        threading.Timer(0.8, lambda: webbrowser.open(local_url)).start()
+
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n正在关闭服务…")
+    finally:
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    # Windows 控制台兼容 UTF-8，避免中文乱码
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    main()
