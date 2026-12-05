@@ -1,0 +1,1186 @@
+package com.wxts.downloader;
+import android.util.TypedValue;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ContentValues;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.DocumentsContract;
+import android.provider.MediaStore;
+import android.text.TextUtils;
+import android.graphics.drawable.GradientDrawable;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.ArrayAdapter;
+import android.widget.AdapterView;
+import android.widget.TextView;
+import android.widget.Toast;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.PrintWriter;
+import java.io.RandomAccessFile;
+import java.io.StringWriter;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLDecoder;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import javax.net.ssl.HostnameVerifier;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSession;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+
+/* JADX INFO: loaded from: classes.dex */
+public class MainActivity extends Activity {
+    public static final String AppVersion = "2.3";
+    private static final int REQ_PICK_DIR = 1001;
+    private static final int DEFAULT_THREADS = 16;
+    /** 可选连接数：普通 / 极限 / 过载 */
+    private static final String[] THREAD_CHOICES = new String[]{
+            "8", "16", "24", "32", "48", "64", "96 极限", "128 极限", "192 过载", "256 过载"
+    };
+    private static final int[] THREAD_VALUES = new int[]{8, 16, 24, 32, 48, 64, 96, 128, 192, 256};
+    /** 写死的站点地址：没下载过也能查更新；隧道节点换了两条都能试 */
+    private static final String[] SITE_ORIGINS = new String[]{
+            "https://frp-jar.com:22016",
+            "https://42.236.89.247:22016"
+    };
+    private int threads = DEFAULT_THREADS;
+    private ProgressBar bar;
+    private ScrollView logScroll;
+    private TextView logText;
+    private SharedPreferences prefs;
+    private TextView saveLabel;
+    private Button startBtn;
+    private TextView statusText;
+    private EditText urlInput;
+    private Spinner threadSpinner;
+    private TextView probeLabel;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private volatile boolean running = false;
+    private final AtomicLong gotBytes = new AtomicLong(0);
+    private long totalBytes = 0;
+    /** 多源：同一个文件的若干镜像 */
+    private String[] sources = new String[0];
+    private int[] srcFails = new int[0];
+    private final java.util.concurrent.atomic.AtomicInteger srcCursor = new java.util.concurrent.atomic.AtomicInteger(0);
+    private long startTime = 0;
+    private final StringBuilder logBuf = new StringBuilder();
+    private String saveTreeUri = "";
+
+    @Override // android.app.Activity
+    protected void onCreate(Bundle bundle) {
+        super.onCreate(bundle);
+        try {
+            buildUi();
+        } catch (Throwable th) {
+            showCrash(th);
+        }
+    }
+
+    private void showCrash(Throwable th) {
+        try {
+            StringWriter stringWriter = new StringWriter();
+            th.printStackTrace(new PrintWriter(stringWriter));
+            new AlertDialog.Builder(this).setTitle("启动失败：" + th.getClass().getSimpleName()).setMessage(stringWriter.toString()).setPositiveButton("关闭", (DialogInterface.OnClickListener) null).show();
+        } catch (Throwable th2) {
+            finish();
+        }
+    }
+
+    private void buildUi() {
+        trustAllTls();
+        final int BG = 0xFF140D1E, CARD = 0xFF221733, TXT = 0xFFF3E6FF, DIM = 0xFFA791C8;
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG);
+
+        // ── 顶部横幅：和 Windows 版同一张图 ──
+        FrameLayout header = new FrameLayout(this);
+        ImageView banner = new ImageView(this);
+        banner.setImageResource(R.drawable.banner);
+        banner.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        header.addView(banner, new FrameLayout.LayoutParams(-1, -1));
+        TextView title = new TextView(this);
+        title.setText("妄想天使 · 多线程下载器");
+        title.setTextColor(0xFFFFFFFF);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        title.setShadowLayer(dp(6), 0, dp(2), 0xEE000000);
+        title.setGravity(Gravity.BOTTOM);
+        FrameLayout.LayoutParams titleLp = new FrameLayout.LayoutParams(-1, -1);
+        titleLp.leftMargin = dp(20);
+        titleLp.bottomMargin = dp(30);
+        header.addView(title, titleLp);
+        TextView sub = new TextView(this);
+        sub.setText("多开几路连接，绕过单连接限速");
+        sub.setTextColor(0xFFEBD6FA);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        sub.setShadowLayer(dp(4), 0, dp(1), 0xCC000000);
+        FrameLayout.LayoutParams subLp = new FrameLayout.LayoutParams(-1, -2);
+        subLp.leftMargin = dp(20);
+        subLp.bottomMargin = dp(10);
+        header.addView(sub, subLp);
+        root.addView(header, new LinearLayout.LayoutParams(-1, dp(150)));
+
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(18);
+        body.setPadding(pad, dp(14), pad, pad);
+
+        // ── 链接输入 ──
+        this.urlInput = new EditText(this);
+        this.urlInput.setHint("https://… 或 http://…");
+        this.urlInput.setTextColor(TXT);
+        this.urlInput.setHintTextColor(0xFF7A6A92);
+        this.urlInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        this.urlInput.setSingleLine(false);
+        this.urlInput.setMinLines(3);
+        this.urlInput.setGravity(Gravity.TOP | Gravity.START);
+        this.urlInput.setBackground(roundBg(CARD, 12, 0x331E1230, 1));
+        this.urlInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        body.addView(this.urlInput, lp(0, 0, 0));
+
+        // ── 检测结果（能不能下 / 建议多少线程）──
+        this.probeLabel = new TextView(this);
+        this.probeLabel.setText("粘贴链接后自动检测能不能下、该开多少线程");
+        this.probeLabel.setTextColor(DIM);
+        this.probeLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        body.addView(this.probeLabel, lp(0, 0, 8));
+
+        // ── 连接数 + 开始下载 ──
+        LinearLayout row1 = new LinearLayout(this);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        row1.setGravity(Gravity.CENTER_VERTICAL);
+        TextView tl = new TextView(this);
+        tl.setText("连接数");
+        tl.setTextColor(DIM);
+        tl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        row1.addView(tl);
+        this.threadSpinner = new Spinner(this);
+        ArrayAdapter<String> threadAdapter = new ArrayAdapter<String>(
+                this, android.R.layout.simple_spinner_item, THREAD_CHOICES) {
+            @Override
+            public View getView(int position, View convertView, android.view.ViewGroup parent) {
+                TextView tv = (TextView) super.getView(position, convertView, parent);
+                tv.setTextColor(TXT);
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                return tv;
+            }
+
+            @Override
+            public View getDropDownView(int position, View convertView, android.view.ViewGroup parent) {
+                TextView tv = (TextView) super.getDropDownView(position, convertView, parent);
+                tv.setTextColor(0xFF222222);
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                return tv;
+            }
+        };
+        threadAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        this.threadSpinner.setAdapter(threadAdapter);
+        this.threadSpinner.setBackground(roundBg(CARD, 10, 0x331E1230, 1));
+        LinearLayout.LayoutParams spinLp = new LinearLayout.LayoutParams(0, dp(38), 1.0f);
+        spinLp.leftMargin = dp(10);
+        row1.addView(this.threadSpinner, spinLp);
+        this.startBtn = new Button(this);
+        this.startBtn.setText("开始下载");
+        this.startBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        this.startBtn.setTextColor(0xFFFFFFFF);
+        this.startBtn.setBackground(roundBg(0xFF7C4CC8, 12, 0xFFD65CBE, 1));
+        LinearLayout.LayoutParams startLp = new LinearLayout.LayoutParams(dp(112), dp(40));
+        startLp.leftMargin = dp(10);
+        row1.addView(this.startBtn, startLp);
+        this.startBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String u = urlInput.getText().toString().trim();
+                if (TextUtils.isEmpty(u)) {
+                    toast("先粘贴下载链接");
+                    return;
+                }
+                if (running) {
+                    toast("正在下载中…");
+                    return;
+                }
+                startDownload(u);
+            }
+        });
+        body.addView(row1, lp(0, 0, 12));
+
+        // ── 保存位置 + 两个按钮 ──
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        row2.setGravity(Gravity.CENTER_VERTICAL);
+        this.saveLabel = new TextView(this);
+        this.saveLabel.setTextColor(DIM);
+        this.saveLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        row2.addView(this.saveLabel, new LinearLayout.LayoutParams(0, -2, 1.0f));
+        Button folderBtn = new Button(this);
+        folderBtn.setText("选择文件夹");
+        folderBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        folderBtn.setTextColor(TXT);
+        folderBtn.setBackground(roundBg(CARD, 10, 0x33D65CBE, 1));
+        folderBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                pickSaveDir();
+            }
+        });
+        row2.addView(folderBtn, new LinearLayout.LayoutParams(dp(96), dp(36)));
+        Button updateBtn = new Button(this);
+        updateBtn.setText("检查更新");
+        updateBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        updateBtn.setTextColor(TXT);
+        updateBtn.setBackground(roundBg(CARD, 10, 0x33D65CBE, 1));
+        updateBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                checkUpdate(false);
+            }
+        });
+        LinearLayout.LayoutParams updLp = new LinearLayout.LayoutParams(dp(88), dp(36));
+        updLp.leftMargin = dp(8);
+        row2.addView(updateBtn, updLp);
+        body.addView(row2, lp(0, 0, 10));
+
+        // ── 进度 / 状态 / 日志 ──
+        this.bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        this.bar.setMax(1000);
+        this.bar.setProgress(0);
+        body.addView(this.bar, lp(0, dp(16), 12));
+        this.statusText = new TextView(this);
+        this.statusText.setText("等待开始");
+        this.statusText.setTextColor(0xFFCFB9E8);
+        this.statusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        body.addView(this.statusText, lp(0, 0, 8));
+        this.logScroll = new ScrollView(this);
+        this.logScroll.setBackground(roundBg(0xFF170F22, 10, 0x221E1230, 1));
+        this.logScroll.setPadding(dp(10), dp(10), dp(10), dp(10));
+        this.logText = new TextView(this);
+        this.logText.setTextColor(0xFF9C86B8);
+        this.logText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        this.logText.setText("使用步骤：\n" +
+                "  1. 打开网站，在任意文件右侧点「多线程」，链接会自动复制（30 分钟有效）\n" +
+                "  2. 把链接粘到上面的输入框，会自动检测能不能下、建议开多少线程\n" +
+                "  3. 连接数默认听建议；对面单连接限速狠就往右加到 96/128 极限、192/256 过载\n" +
+                "  4. 点「开始下载」，完成后自动存到你选的位置\n\n" +
+                "提示：隧道用的是自签证书，本程序已默认放行并强制 TLS 1.2；真报 SSL 错误就把系统时间校准再试。");
+        this.logScroll.addView(this.logText);
+        body.addView(this.logScroll, new LinearLayout.LayoutParams(-1, 0, 1.0f));
+
+        // ── 免责声明（点开看全文）──
+        TextView disclaimer = new TextView(this);
+        disclaimer.setText("免责声明：个人爱好作品 · 与《绝区零》官方无关（点这里看全文）");
+        disclaimer.setTextColor(0xFF8C76A8);
+        disclaimer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        disclaimer.setSingleLine(false);
+        disclaimer.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showDisclaimer();
+            }
+        });
+        body.addView(disclaimer, lp(0, 0, 8));
+        root.addView(body, new LinearLayout.LayoutParams(-1, 0, 1.0f));
+
+        this.prefs = getSharedPreferences("wxts", 0);
+        this.saveTreeUri = this.prefs.getString("tree", "");
+        int savedThreads = this.prefs.getInt("threads", DEFAULT_THREADS);
+        int savedIdx = 1;
+        for (int k = 0; k < THREAD_VALUES.length; k++) {
+            if (THREAD_VALUES[k] == savedThreads) {
+                savedIdx = k;
+            }
+        }
+        this.threadSpinner.setSelection(savedIdx);
+        this.threads = THREAD_VALUES[savedIdx];
+        this.threadSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> adapterView, View view, int i, long j) {
+                MainActivity.this.threads = THREAD_VALUES[i];
+                MainActivity.this.prefs.edit().putInt("threads", MainActivity.this.threads).apply();
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> adapterView) {
+            }
+        });
+        refreshSaveLabel();
+        setContentView(root);
+        this.urlInput.addTextChangedListener(new android.text.TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override
+            public void afterTextChanged(android.text.Editable e) {
+                scheduleProbe();
+            }
+        });
+        checkUpdate(true);
+    }
+
+private static final String DISCLAIMER =
+            "本程序（妄想天使 · 多线程下载器）与配套的「公网文件站」都是个人爱好者出于对《绝区零》中"
+            + "「妄想天使」（Angels of Delusion）的喜爱做的非商业作品，不是官方产品，也不代表任何官方立场。\n\n"
+            + "1. 与版权方无关：与米哈游 / HoYoverse 及《绝区零》官方没有任何隶属、合作、赞助或授权关系。\n"
+            + "2. 无意侵权：名称、图标、横幅里的角色形象等，著作权归原权利人所有；我们只作个人欣赏与非商业展示，"
+            + "绝无冒用、抄袭或侵犯任何权利的意图。\n"
+            + "3. 不提供游戏资源：本程序只是下载工具，不提供、不传播游戏本体、破解或付费内容。\n"
+            + "4. 权利主张：若权利人认为哪里不妥，请发邮件到 3042159810@qq.com，我们会第一时间删除或替换。\n"
+            + "5. 使用风险自负：本程序按「现状」提供，不对可用性、安全性作任何担保。\n\n"
+            + "如有冒犯，还请见谅 —— 我们只是单纯喜欢这个企划。";
+
+    private void showDisclaimer() {
+        new AlertDialog.Builder(this)
+                .setTitle("免责声明")
+                .setMessage(DISCLAIMER)
+                .setPositiveButton("知道了", null)
+                .show();
+    }
+    private GradientDrawable roundBg(int color, int radiusDp, int strokeColor, int strokeWidthDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(dp(radiusDp));
+        if (strokeWidthDp > 0) {
+            d.setStroke(dp(strokeWidthDp), strokeColor);
+        }
+        return d;
+    }
+
+    private final Handler probeHandler = new Handler(Looper.getMainLooper());
+    private Runnable probeRunnable;
+    private int probeSeq = 0;
+
+    /** 输入停 800ms 自动检测：能不能下、多大、支不支持分段、单连接多快、建议几条线程 */
+    private void scheduleProbe() {
+        if (probeRunnable != null) {
+            probeHandler.removeCallbacks(probeRunnable);
+        }
+        probeRunnable = new Runnable() {
+            @Override
+            public void run() {
+                startProbe(urlInput.getText().toString().trim());
+            }
+        };
+        probeHandler.postDelayed(probeRunnable, 800);
+    }
+
+    private void startProbe(final String url) {
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            probeLabel.setTextColor(0xFFA791C8);
+            probeLabel.setText("粘贴链接后自动检测能不能下、该开多少线程");
+            return;
+        }
+        final int seq = ++probeSeq;
+        probeLabel.setTextColor(0xFFC8B4E6);
+        probeLabel.setText("正在检测这个链接…");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                long size = -1;
+                boolean ranges = false;
+                double bps = 0;
+                String err = null;
+                try {
+                    HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                    c.setConnectTimeout(15000);
+                    c.setReadTimeout(15000);
+                    c.setRequestProperty("Range", "bytes=0-524287");
+                    c.setRequestProperty("Accept-Encoding", "identity");
+                    int code = c.getResponseCode();
+                    ranges = code == 206;
+                    if (ranges) {
+                        String cr = c.getHeaderField("Content-Range");
+                        if (cr != null && cr.contains("/")) {
+                            size = Long.parseLong(cr.substring(cr.lastIndexOf('/') + 1).trim());
+                        }
+                    } else if (code == 200) {
+                        size = c.getContentLengthLong();
+                    } else if (code == 401 || code == 403) {
+                        throw new Exception("服务器拒绝访问（HTTP " + code + "）");
+                    }
+                    long t0 = System.currentTimeMillis();
+                    InputStream in = c.getInputStream();
+                    byte[] buf = new byte[65536];
+                    long got = 0;
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        got += n;
+                        if (got >= 512 * 1024) {
+                            break;
+                        }
+                    }
+                    in.close();
+                    c.disconnect();
+                    double secs = Math.max(0.05, (System.currentTimeMillis() - t0) / 1000.0);
+                    bps = got / secs;
+                } catch (Exception e) {
+                    err = e.getMessage();
+                }
+                final long fSize = size;
+                final boolean fRanges = ranges;
+                final double fBps = bps;
+                final String fErr = err;
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (seq != probeSeq) {
+                            return;
+                        }
+                        applyProbeResult(fSize, fRanges, fBps, fErr);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void applyProbeResult(long size, boolean ranges, double bps, String err) {
+        if (err != null) {
+            probeLabel.setTextColor(0xFFFF7878);
+            probeLabel.setText("✗ 这个链接下不了：" + err);
+            return;
+        }
+        if (size <= 0) {
+            probeLabel.setTextColor(0xFFFFB45A);
+            probeLabel.setText("⚠ 能连上，但拿不到文件大小（可能不是直链）");
+            return;
+        }
+        if (!ranges) {
+            probeLabel.setTextColor(0xFFFFB45A);
+            probeLabel.setText("✓ 可下载 · " + human(size) + " · 服务器不支持分段 —— 只能用 1 条连接");
+            selectThreadsByValue(1);
+            return;
+        }
+        int sug = suggestThreads(size, bps);
+        probeLabel.setTextColor(0xFF7BE08A);
+        probeLabel.setText("✓ 可下载 · " + human(size) + " · 支持分段 · 单连接 " + human((long) bps) + "/s · 建议 " + sug + " 线程");
+        selectThreadsByValue(sug);
+    }
+
+    private static int suggestThreads(long size, double bps) {
+        if (size <= 2L * 1024 * 1024) return 8;
+        int t;
+        if (bps >= 5e6) t = 8;
+        else if (bps >= 2e6) t = 12;
+        else if (bps >= 1e6) t = 16;
+        else if (bps >= 500e3) t = 24;
+        else if (bps >= 200e3) t = 32;
+        else t = 48;
+        long maxBySize = Math.max(8, size / (512 * 1024));
+        t = (int) Math.min(t, maxBySize);
+        if (t > 64) t = 64;
+        return Math.max(8, t);
+    }
+
+    private void selectThreadsByValue(int want) {
+        if (threadSpinner == null) return;
+        int best = 1;
+        int bestDiff = Integer.MAX_VALUE;
+        for (int i = 0; i < THREAD_VALUES.length; i++) {
+            int d = Math.abs(THREAD_VALUES[i] - want);
+            if (d < bestDiff) {
+                bestDiff = d;
+                best = i;
+            }
+        }
+        if (threadSpinner.getSelectedItemPosition() != best) {
+            threadSpinner.setSelection(best);
+        }
+    }
+
+    private void refreshSaveLabel() {
+        if (this.saveLabel == null) {
+            return;
+        }
+        if (this.saveTreeUri == null || this.saveTreeUri.length() == 0) {
+            this.saveLabel.setText("保存到：系统「下载」目录");
+        } else {
+            this.saveLabel.setText("保存到：已选定的文件夹");
+        }
+    }
+
+    /* JADX INFO: Access modifiers changed from: private */
+    public void pickSaveDir() {
+        try {
+            Intent intent = new Intent("android.intent.action.OPEN_DOCUMENT_TREE");
+            intent.addFlags(67);
+            startActivityForResult(intent, REQ_PICK_DIR);
+        } catch (Exception e) {
+            toast("这个系统不支持选文件夹：" + e.getMessage());
+        }
+    }
+
+    @Override // android.app.Activity
+    protected void onActivityResult(int i, int i2, Intent intent) {
+        Uri data;
+        super.onActivityResult(i, i2, intent);
+        if (i != REQ_PICK_DIR || i2 != -1 || intent == null || (data = intent.getData()) == null) {
+            return;
+        }
+        try {
+            getContentResolver().takePersistableUriPermission(data, 3);
+        } catch (Exception e) {
+        }
+        this.saveTreeUri = data.toString();
+        if (this.prefs != null) {
+            this.prefs.edit().putString("tree", this.saveTreeUri).apply();
+        }
+        refreshSaveLabel();
+        toast("保存位置已改");
+    }
+
+    /* JADX INFO: Access modifiers changed from: private */
+    /* JADX INFO: Access modifiers changed from: private */
+    public void checkUpdate(final boolean z) {
+        final java.util.List<String> cands = new java.util.ArrayList<String>();
+        String saved = this.prefs != null ? this.prefs.getString("origin", "") : "";
+        if (saved != null && saved.length() > 0) {
+            cands.add(saved);
+        }
+        for (int i = 0; i < SITE_ORIGINS.length; i++) {
+            if (!cands.contains(SITE_ORIGINS[i])) {
+                cands.add(SITE_ORIGINS[i]);
+            }
+        }
+        if (!z) {
+            setStatus("正在检查更新…");
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String lastErr = null;
+                for (int ci = 0; ci < cands.size(); ci++) {
+                    String origin = cands.get(ci);
+                    try {
+                        String json = MainActivity.httpGet(origin + "/api/tool-version");
+                        String ver = MainActivity.jsonField(json, "android", "version");
+                        String url = MainActivity.jsonField(json, "android", "url");
+                        if (ver.length() == 0 || url.length() == 0) {
+                            throw new Exception("服务器没返回版本信息");
+                        }
+                        if (url.startsWith("/")) {
+                            url = origin + url;
+                        }
+                        if (MainActivity.compareVersion(ver, MainActivity.AppVersion) > 0) {
+                            MainActivity.this.promptUpdate(ver, url);
+                        } else if (!z) {
+                            MainActivity.this.setStatus("已是最新版本 " + MainActivity.AppVersion);
+                        }
+                        return;
+                    } catch (Exception e) {
+                        lastErr = e.getMessage();
+                    }
+                }
+                if (!z) {
+                    MainActivity.this.setStatus("检查更新失败：" + lastErr);
+                }
+            }
+        }).start();
+    }
+
+    /* JADX INFO: Access modifiers changed from: private */
+    public void promptUpdate(final String str, final String str2) {
+        this.ui.post(new Runnable() { // from class: com.wxts.downloader.MainActivity.5
+            @Override // java.lang.Runnable
+            public void run() {
+                try {
+                    new AlertDialog.Builder(MainActivity.this).setTitle("发现新版本 " + str).setMessage("当前 1.3，是否下载新版安装包？\n下载完成后点安装即可覆盖升级。").setPositiveButton("去下载", new DialogInterface.OnClickListener() { // from class: com.wxts.downloader.MainActivity.5.1
+                        @Override // android.content.DialogInterface.OnClickListener
+                        public void onClick(DialogInterface dialogInterface, int i) {
+                            try {
+                                MainActivity.this.startActivity(new Intent("android.intent.action.VIEW", Uri.parse(str2)));
+                            } catch (Exception e) {
+                                MainActivity.this.toast("打不开浏览器：" + e.getMessage());
+                            }
+                        }
+                    }).setNegativeButton("以后再说", (DialogInterface.OnClickListener) null).show();
+                } catch (Exception e) {
+                }
+            }
+        });
+    }
+
+    /* JADX INFO: Access modifiers changed from: private */
+    public static String httpGet(String str) throws Exception {
+        HttpURLConnection httpURLConnection = (HttpURLConnection) new URL(str).openConnection();
+        httpURLConnection.setConnectTimeout(15000);
+        httpURLConnection.setReadTimeout(15000);
+        httpURLConnection.setRequestProperty("User-Agent", "WxtsUpdater/1.0 (Android)");
+        try {
+            InputStream inputStream = httpURLConnection.getInputStream();
+            ByteArrayOutputStream byteArrayOutputStream = new ByteArrayOutputStream();
+            byte[] bArr = new byte[8192];
+            while (true) {
+                int i = inputStream.read(bArr);
+                if (i <= 0) {
+                    inputStream.close();
+                    return new String(byteArrayOutputStream.toByteArray(), "UTF-8");
+                }
+                byteArrayOutputStream.write(bArr, 0, i);
+            }
+        } finally {
+            httpURLConnection.disconnect();
+        }
+    }
+
+    /* JADX INFO: Access modifiers changed from: private */
+    public static String jsonField(String str, String str2, String str3) {
+        int iIndexOf = str.indexOf("\"" + str2 + "\"");
+        if (iIndexOf < 0) {
+            return "";
+        }
+        int iIndexOf2 = str.indexOf(123, iIndexOf);
+        int iIndexOf3 = str.indexOf(125, iIndexOf2);
+        if (iIndexOf2 < 0 || iIndexOf3 < 0) {
+            return "";
+        }
+        Matcher matcher = Pattern.compile("\"" + str3 + "\"\\s*:\\s*\"([^\"]*)\"").matcher(str.substring(iIndexOf2, iIndexOf3));
+        return matcher.find() ? matcher.group(1) : "";
+    }
+
+    /* JADX INFO: Access modifiers changed from: private */
+    public static int compareVersion(String str, String str2) {
+        int i;
+        int i2;
+        String[] strArrSplit = str.split("\\.");
+        String[] strArrSplit2 = str2.split("\\.");
+        int iMax = Math.max(strArrSplit.length, strArrSplit2.length);
+        int i3 = 0;
+        while (i3 < iMax) {
+            try {
+                i = i3 < strArrSplit.length ? Integer.parseInt(strArrSplit[i3].trim()) : 0;
+            } catch (Exception e) {
+                i = 0;
+            }
+            try {
+                i2 = i3 < strArrSplit2.length ? Integer.parseInt(strArrSplit2[i3].trim()) : 0;
+            } catch (Exception e2) {
+                i2 = 0;
+            }
+            if (i != i2) {
+                return i > i2 ? 1 : -1;
+            }
+            i3++;
+        }
+        return 0;
+    }
+
+    private LinearLayout.LayoutParams lp(int i, int i2, int i3) {
+        if (i == 0) {
+            i = -1;
+        }
+        if (i2 == 0) {
+            i2 = -2;
+        }
+        LinearLayout.LayoutParams layoutParams = new LinearLayout.LayoutParams(i, i2);
+        layoutParams.topMargin = dp(i3);
+        return layoutParams;
+    }
+
+    private int dp(int i) {
+        return (int) (i * getResources().getDisplayMetrics().density);
+    }
+
+    /* JADX INFO: Access modifiers changed from: private */
+    public void toast(final String str) {
+        this.ui.post(new Runnable() { // from class: com.wxts.downloader.MainActivity.6
+            @Override // java.lang.Runnable
+            public void run() {
+                Toast.makeText(MainActivity.this, str, 0).show();
+            }
+        });
+    }
+
+    /* JADX INFO: Access modifiers changed from: private */
+    public void log(final String str) {
+        this.ui.post(new Runnable() { // from class: com.wxts.downloader.MainActivity.7
+            @Override // java.lang.Runnable
+            public void run() {
+                MainActivity.this.logBuf.append(str).append('\n');
+                MainActivity.this.logText.setText(MainActivity.this.logBuf.toString());
+                MainActivity.this.logScroll.post(new Runnable() { // from class: com.wxts.downloader.MainActivity.7.1
+                    @Override // java.lang.Runnable
+                    public void run() {
+                        MainActivity.this.logScroll.fullScroll(130);
+                    }
+                });
+            }
+        });
+    }
+
+    /* JADX INFO: Access modifiers changed from: private */
+    public void setStatus(final String str) {
+        this.ui.post(new Runnable() { // from class: com.wxts.downloader.MainActivity.8
+            @Override // java.lang.Runnable
+            public void run() {
+                MainActivity.this.statusText.setText(str);
+            }
+        });
+    }
+
+    private void trustAllTls() {
+        try {
+            TrustManager[] trustManagerArr = {new X509TrustManager() { // from class: com.wxts.downloader.MainActivity.9
+                @Override // javax.net.ssl.X509TrustManager
+                public void checkClientTrusted(X509Certificate[] x509CertificateArr, String str) {
+                }
+
+                @Override // javax.net.ssl.X509TrustManager
+                public void checkServerTrusted(X509Certificate[] x509CertificateArr, String str) {
+                }
+
+                @Override // javax.net.ssl.X509TrustManager
+                public X509Certificate[] getAcceptedIssuers() {
+                    return new X509Certificate[0];
+                }
+            }};
+            SSLContext sSLContext = SSLContext.getInstance("TLS");
+            sSLContext.init(null, trustManagerArr, new SecureRandom());
+            HttpsURLConnection.setDefaultSSLSocketFactory(sSLContext.getSocketFactory());
+            HttpsURLConnection.setDefaultHostnameVerifier(new HostnameVerifier() { // from class: com.wxts.downloader.MainActivity.10
+                @Override // javax.net.ssl.HostnameVerifier
+                public boolean verify(String str, SSLSession sSLSession) {
+                    return true;
+                }
+            });
+        } catch (Exception e) {
+        }
+    }
+
+    /* JADX INFO: Access modifiers changed from: private */
+    public void startDownload(final String str) {
+        this.running = true;
+        this.gotBytes.set(0L);
+        this.totalBytes = 0L;
+        this.startTime = System.currentTimeMillis();
+        this.logBuf.setLength(0);
+        this.logText.setText("");
+        this.bar.setProgress(0);
+        this.startBtn.setEnabled(false);
+        setStatus("探测文件大小…");
+        log("链接：" + str);
+        try {
+            URL url = new URL(str);
+            String str2 = url.getProtocol() + "://" + url.getAuthority();
+            if (this.prefs != null) {
+                this.prefs.edit().putString("origin", str2).apply();
+            }
+        } catch (Exception e) {
+        }
+        new Thread(new Runnable() { // from class: com.wxts.downloader.MainActivity.11
+            @Override // java.lang.Runnable
+            public void run() {
+                Handler handler;
+                Runnable runnable;
+                try {
+                    try {
+                        MainActivity.this.doDownload(str);
+                        MainActivity.this.running = false;
+                        handler = MainActivity.this.ui;
+                        runnable = new Runnable() { // from class: com.wxts.downloader.MainActivity.11.1
+                            @Override // java.lang.Runnable
+                            public void run() {
+                                MainActivity.this.startBtn.setEnabled(true);
+                            }
+                        };
+                    } catch (Exception e2) {
+                        MainActivity.this.log("失败：" + e2.getClass().getSimpleName() + " " + e2.getMessage());
+                        MainActivity.this.setStatus("下载失败");
+                        MainActivity.this.running = false;
+                        handler = MainActivity.this.ui;
+                        runnable = new Runnable() { // from class: com.wxts.downloader.MainActivity.11.1
+                            @Override // java.lang.Runnable
+                            public void run() {
+                                MainActivity.this.startBtn.setEnabled(true);
+                            }
+                        };
+                    }
+                    handler.post(runnable);
+                } catch (Throwable th) {
+                    MainActivity.this.running = false;
+                    MainActivity.this.ui.post(new Runnable() { // from class: com.wxts.downloader.MainActivity.11.1
+                        @Override // java.lang.Runnable
+                        public void run() {
+                            MainActivity.this.startBtn.setEnabled(true);
+                        }
+                    });
+                    throw th;
+                }
+            }
+        }).start();
+    }
+
+    /* JADX INFO: Access modifiers changed from: private */
+    public void doDownload(final String str) throws Exception {
+        final long jProbeSize = probeSize(str);
+        if (jProbeSize <= 0) {
+            throw new Exception("拿不到文件大小，链接可能无效或需要登录");
+        }
+        this.totalBytes = jProbeSize;
+
+        // 多源：输入框里贴多行链接就当作同一文件的镜像（和电脑版同一套规则）
+        java.util.List<String> mirrors = new java.util.ArrayList<String>();
+        mirrors.add(str);
+        for (String u : str.split("[\\s;]+")) {
+            String t = u.trim();
+            if (!t.startsWith("http://") && !t.startsWith("https://")) {
+                continue;
+            }
+            if (mirrors.contains(t)) {
+                continue;
+            }
+            try {
+                long s2 = probeSize(t);
+                if (s2 == jProbeSize) {
+                    mirrors.add(t);
+                } else {
+                    log("[!] 源大小不一致，已忽略：" + t);
+                }
+            } catch (Exception e) {
+                log("[!] 源连不上，已忽略：" + t);
+            }
+        }
+        this.sources = mirrors.toArray(new String[0]);
+        this.srcFails = new int[this.sources.length];
+        if (this.sources.length > 1) {
+            log("多源模式：" + this.sources.length + " 个源同时下，按块轮换；某个源失败会自动绕开");
+        }
+        log("文件大小：" + human(jProbeSize));
+        String strGuessName = guessName(str);
+        File externalFilesDir = getExternalFilesDir(null);
+        if (externalFilesDir == null) {
+            externalFilesDir = getFilesDir();
+        }
+        if (externalFilesDir == null) {
+            throw new Exception("拿不到可写目录");
+        }
+        File file = new File(externalFilesDir, strGuessName + ".part");
+        RandomAccessFile randomAccessFile = new RandomAccessFile(file, "rw");
+        randomAccessFile.setLength(jProbeSize);
+        randomAccessFile.close();
+        log("临时文件：" + file.getAbsolutePath());
+        final int segs = this.threads > 0 ? this.threads : DEFAULT_THREADS;
+        setStatus("开始下载，共 " + segs + " 段");
+        if (segs >= 192) {
+            log("过载模式：开 " + segs + " 条连接，占满带宽，对方可能限速或封 IP");
+        } else if (segs >= 96) {
+            log("极限模式：开 " + segs + " 条连接，单连接被限速时最有用");
+        }
+        final long chunkSize = Math.max(256 * 1024, Math.min(8L * 1024 * 1024, jProbeSize / ((long) segs * 8L)));
+        final long chunkCount = (jProbeSize + chunkSize - 1) / chunkSize;
+        final AtomicLong nextChunk = new AtomicLong(0);
+        log("分块：" + human(chunkSize) + " × " + chunkCount + " 块，由 " + segs + " 条连接抢着下");
+        ArrayList arrayList = new ArrayList();
+        boolean[] zArr = {false};
+        final String[] strArr = {""};
+        for (int i = 0; i < segs; i++) {
+            final boolean[] zArr2 = zArr;
+            final File file2 = file;
+            Thread thread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        while (MainActivity.this.running) {
+                            long idx = nextChunk.getAndIncrement();
+                            long s = idx * chunkSize;
+                            if (s >= jProbeSize) {
+                                break;
+                            }
+                            long e = Math.min(jProbeSize - 1, s + chunkSize - 1);
+                            MainActivity.this.downloadChunk(file2, s, e);
+                        }
+                    } catch (Exception ex) {
+                        zArr2[0] = true;
+                        strArr[0] = ex.getMessage();
+                        MainActivity.this.log("分块失败：" + strArr[0]);
+                    }
+                }
+            });
+            thread.start();
+            arrayList.add(thread);
+        }
+        boolean[] zArr3 = zArr;
+        String str2 = strGuessName;
+        File file3 = file;
+        Thread thread2 = new Thread(new Runnable() { // from class: com.wxts.downloader.MainActivity.13
+            @Override // java.lang.Runnable
+            public void run() {
+                while (MainActivity.this.running) {
+                    long j3 = MainActivity.this.gotBytes.get();
+                    final int i3 = jProbeSize > 0 ? (int) ((1000 * j3) / jProbeSize) : 0;
+                    final String str3 = MainActivity.human(j3) + " / " + MainActivity.human(jProbeSize) + "  " + (((double) i3) / 10.0d) + "%  " + MainActivity.this.speedText(j3);
+                    MainActivity.this.ui.post(new Runnable() { // from class: com.wxts.downloader.MainActivity.13.1
+                        @Override // java.lang.Runnable
+                        public void run() {
+                            MainActivity.this.bar.setProgress(i3);
+                            MainActivity.this.statusText.setText(str3);
+                        }
+                    });
+                    try {
+                        Thread.sleep(400L);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                }
+            }
+        });
+        thread2.start();
+        Iterator it = arrayList.iterator();
+        while (it.hasNext()) {
+            ((Thread) it.next()).join();
+        }
+        this.running = false;
+        thread2.join(1000L);
+        if (!zArr3[0]) {
+            log("下载完成，保存到相册/下载目录…");
+            String strPublishToDownloads = publishToDownloads(file3, str2);
+            long jMax = Math.max(1L, System.currentTimeMillis() - this.startTime) / 1000;
+            log("已完成：" + strPublishToDownloads);
+            log("总耗时 " + jMax + " 秒，平均 " + human(jProbeSize / Math.max(1L, jMax)) + "/s");
+            setStatus("✅ 完成：" + str2);
+            return;
+        }
+        throw new Exception("有分段下载失败：" + strArr[0]);
+    }
+
+    private long probeSize(String str) throws Exception {
+        HttpURLConnection httpURLConnectionOpen = open(str, 0L, 0L);
+        try {
+            int responseCode = httpURLConnectionOpen.getResponseCode();
+            if (responseCode == 206) {
+                String headerField = httpURLConnectionOpen.getHeaderField("Content-Range");
+                if (headerField == null || !headerField.contains("/")) {
+                    httpURLConnectionOpen.disconnect();
+                    return -1L;
+                }
+                long j = Long.parseLong(headerField.substring(headerField.lastIndexOf(47) + 1).trim());
+                httpURLConnectionOpen.disconnect();
+                return j;
+            }
+            if (responseCode == 200) {
+                long contentLengthLong = httpURLConnectionOpen.getContentLengthLong();
+                httpURLConnectionOpen.disconnect();
+                return contentLengthLong;
+            }
+            if (responseCode == 401 || responseCode == 403) {
+                throw new Exception("服务器拒绝访问（HTTP " + responseCode + "），请确认链接带签名且未过期");
+            }
+            throw new Exception("HTTP " + responseCode);
+        } catch (Throwable th) {
+            httpURLConnectionOpen.disconnect();
+            throw th;
+        }
+    }
+
+    private HttpURLConnection open(String str, long j, long j2) throws Exception {
+        HttpURLConnection httpURLConnection = (HttpURLConnection) new URL(str).openConnection();
+        httpURLConnection.setConnectTimeout(20000);
+        httpURLConnection.setReadTimeout(60000);
+        httpURLConnection.setRequestProperty("User-Agent", "WxtsMultiDownloader/1.0 (Android)");
+        httpURLConnection.setRequestProperty("Accept-Encoding", "identity");
+        if (j2 > j || j > 0) {
+            httpURLConnection.setRequestProperty("Range", "bytes=" + j + "-" + j2);
+        }
+        httpURLConnection.setInstanceFollowRedirects(true);
+        return httpURLConnection;
+    }
+
+    /* JADX INFO: Access modifiers changed from: private */
+    /* JADX INFO: Access modifiers changed from: private */
+    /** 轮询挑源：连续失败 3 次的先绕开，全挂就清零重来 */
+    private String pickSource() {
+        if (this.sources.length == 0) {
+            return "";
+        }
+        for (int k = 0; k < this.sources.length * 2; k++) {
+            int i = Math.abs(this.srcCursor.getAndIncrement() % this.sources.length);
+            if (this.srcFails[i] < 3) {
+                return this.sources[i];
+            }
+        }
+        for (int i = 0; i < this.srcFails.length; i++) {
+            this.srcFails[i] = 0;
+        }
+        return this.sources[0];
+    }
+
+    private int sourceIndex(String u) {
+        for (int i = 0; i < this.sources.length; i++) {
+            if (this.sources[i].equals(u)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    public void downloadChunk(File file, long start, long end) throws Exception {
+        long pos = start;
+        int attempt = 0;
+        while (pos <= end && this.running) {
+            String u = pickSource();
+            int idx = sourceIndex(u);
+            try {
+                HttpURLConnection conn = open(u, pos, end);
+                InputStream in = conn.getInputStream();
+                RandomAccessFile out = new RandomAccessFile(file, "rw");
+                out.seek(pos);
+                byte[] buf = new byte[262144];
+                int n;
+                while (pos <= end && (n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                    pos += n;
+                    this.gotBytes.addAndGet(n);
+                }
+                out.close();
+                in.close();
+                conn.disconnect();
+                if (pos > end) {
+                    return;
+                }
+            } catch (Exception e) {
+                if (idx >= 0) {
+                    this.srcFails[idx] = this.srcFails[idx] + 1;
+                }
+                if (++attempt > 8) {
+                    throw e;
+                }
+                Thread.sleep(300L * Math.min(attempt, 4));
+            }
+        }
+    }
+
+    /* JADX INFO: Access modifiers changed from: private */
+    public String speedText(long j) {
+        return human((long) ((j * 1000.0d) / Math.max(1L, System.currentTimeMillis() - this.startTime))) + "/s";
+    }
+
+    /* JADX INFO: Access modifiers changed from: private */
+    public static String human(long j) {
+        if (j < 1024) {
+            return j + " B";
+        }
+        if (j < 1048576) {
+            return String.format("%.0f KB", Double.valueOf(j / 1024.0d));
+        }
+        return j < 1073741824 ? String.format("%.1f MB", Double.valueOf(j / 1048576.0d)) : String.format("%.2f GB", Double.valueOf(j / 1.073741824E9d));
+    }
+
+    private static String guessName(String str) {
+        try {
+            String path = new URL(str).getPath();
+            int iLastIndexOf = path.lastIndexOf(47);
+            if (iLastIndexOf >= 0) {
+                path = path.substring(iLastIndexOf + 1);
+            }
+            if (path.contains("%")) {
+                path = URLDecoder.decode(path, "UTF-8");
+            }
+            if (path.isEmpty()) {
+                path = "download.bin";
+            }
+            return path.replaceAll("[\\\\/:*?\"<>|]", "_");
+        } catch (Exception e) {
+            return "download.bin";
+        }
+    }
+
+    private String publishToDownloads(File file, String str) throws Exception {
+        if (this.saveTreeUri != null && this.saveTreeUri.length() > 0) {
+            try {
+                Uri uri = Uri.parse(this.saveTreeUri);
+                Uri uriCreateDocument = DocumentsContract.createDocument(getContentResolver(), DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri)), "application/octet-stream", str);
+                if (uriCreateDocument != null) {
+                    OutputStream outputStreamOpenOutputStream = getContentResolver().openOutputStream(uriCreateDocument);
+                    FileInputStream fileInputStream = new FileInputStream(file);
+                    byte[] bArr = new byte[262144];
+                    long j = 0;
+                    while (true) {
+                        int i = fileInputStream.read(bArr);
+                        if (i <= 0) {
+                            fileInputStream.close();
+                            outputStreamOpenOutputStream.close();
+                            file.delete();
+                            return "选定文件夹/" + str + "（" + human(j) + "）";
+                        }
+                        outputStreamOpenOutputStream.write(bArr, 0, i);
+                        j += (long) i;
+                    }
+                }
+            } catch (Exception e) {
+                log("选定文件夹写入失败，改存系统下载目录：" + e.getMessage());
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentValues contentValues = new ContentValues();
+            contentValues.put("_display_name", str);
+            contentValues.put("mime_type", "application/octet-stream");
+            Uri uriInsert = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues);
+            if (uriInsert == null) {
+                throw new Exception("无法创建下载目录条目");
+            }
+            OutputStream outputStreamOpenOutputStream2 = getContentResolver().openOutputStream(uriInsert);
+            FileInputStream fileInputStream2 = new FileInputStream(file);
+            byte[] bArr2 = new byte[262144];
+            long j2 = 0;
+            while (true) {
+                int i2 = fileInputStream2.read(bArr2);
+                if (i2 <= 0) {
+                    fileInputStream2.close();
+                    outputStreamOpenOutputStream2.close();
+                    file.delete();
+                    return "下载/" + str + "（" + human(j2) + "）";
+                }
+                outputStreamOpenOutputStream2.write(bArr2, 0, i2);
+                j2 += (long) i2;
+            }
+        } else {
+            File file2 = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), str);
+            FileInputStream fileInputStream3 = new FileInputStream(file);
+            FileOutputStream fileOutputStream = new FileOutputStream(file2);
+            byte[] bArr3 = new byte[262144];
+            while (true) {
+                int i3 = fileInputStream3.read(bArr3);
+                if (i3 <= 0) {
+                    fileInputStream3.close();
+                    fileOutputStream.close();
+                    file.delete();
+                    return file2.getAbsolutePath();
+                }
+                fileOutputStream.write(bArr3, 0, i3);
+            }
+        }
+    }
+}
