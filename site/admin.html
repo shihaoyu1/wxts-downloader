@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<title>管理端 · 公网文件站</title>
+<link rel="icon" href="/static/favicon.svg">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="admin-wrap">
+
+  <div class="admin-card" id="loginCard">
+    <h2>管理端登录</h2>
+    <p class="sub">输入管理员口令，查看实时删除密钥。口令在服务启动日志里，或 config.json 的 admin_password。</p>
+    <input class="admin-field" id="pwd" type="password" placeholder="管理员口令" autocomplete="off">
+    <button class="admin-btn" id="loginBtn">登录</button>
+    <div class="admin-err" id="loginErr"></div>
+  </div>
+
+  <div class="admin-card" id="keyCard" hidden>
+    <h2>当前删除密钥</h2>
+    <p class="sub">把这个 6 位数告诉需要删除文件的人，60 秒后自动作废。</p>
+    <div class="key-box">
+      <div class="key-value" id="keyValue">------</div>
+      <div class="key-meta">
+        <span id="countdown">--</span> 秒后更换 ·
+        <span id="windowNo">窗口 --</span>
+      </div>
+      <div class="bar"><i id="keyBar"></i></div>
+    </div>
+
+    <h2 style="margin:26px 0 6px">访问密钥（站点入口）</h2>
+    <p class="sub">固定密钥，重启不变。把它发给要访问站点的人；想换就在下面直接改，旧密钥立刻失效。</p>
+    <div class="key-box access-box">
+      <div class="key-value access-value" id="accessKeyValue">------</div>
+      <div class="key-meta">
+        长期有效 · <span id="accessWindow">固定</span>
+      </div>
+    </div>
+    <div style="display:flex;gap:10px;margin-top:12px;flex-wrap:wrap">
+      <input class="admin-field" id="newAccessKey" type="text" inputmode="numeric" maxlength="6"
+             placeholder="新的 6 位数字密钥" autocomplete="off" style="flex:1;min-width:160px">
+      <button class="admin-btn" id="saveAccessBtn">保存新密钥</button>
+    </div>
+    <div class="admin-err" id="accessMsg"></div>
+    <div style="display:flex;gap:10px;margin-top:18px">
+      <button class="admin-btn ghost" id="refreshBtn">立即刷新</button>
+      <button class="admin-btn ghost" id="logoutBtn">退出登录</button>
+    </div>
+    <p class="key-meta" style="margin-top:14px">
+      用法：删除者在弹窗里输入这 6 位数字，前端会做 SHA-256(key:时间窗) 再发给服务器校验。
+    </p>
+  </div>
+
+  <div class="admin-card" id="blackCard" hidden>
+    <h2>设备黑名单</h2>
+    <p class="sub">连续 5 次输错密钥的设备会被永久封禁，需要在这里手动解封。</p>
+    <div id="blackList" class="black-list">
+      <p class="key-meta">暂无封禁记录</p>
+    </div>
+    <button class="admin-btn ghost" id="blackRefresh" style="margin-top:14px">刷新列表</button>
+  </div>
+
+</div>
+
+<script>
+(function () {
+  var TOKEN_KEY = "nb_admin_token";
+  var els = {
+    loginCard: document.getElementById("loginCard"),
+    keyCard: document.getElementById("keyCard"),
+    pwd: document.getElementById("pwd"),
+    loginBtn: document.getElementById("loginBtn"),
+    loginErr: document.getElementById("loginErr"),
+    keyValue: document.getElementById("keyValue"),
+    countdown: document.getElementById("countdown"),
+    windowNo: document.getElementById("windowNo"),
+    keyBar: document.getElementById("keyBar"),
+    accessKeyValue: document.getElementById("accessKeyValue"),
+    accessWindow: document.getElementById("accessWindow"),
+    blackCard: document.getElementById("blackCard"),
+    blackList: document.getElementById("blackList"),
+    blackRefresh: document.getElementById("blackRefresh"),
+    refreshBtn: document.getElementById("refreshBtn"),
+    logoutBtn: document.getElementById("logoutBtn"),
+    newAccessKey: document.getElementById("newAccessKey"),
+    saveAccessBtn: document.getElementById("saveAccessBtn"),
+    accessMsg: document.getElementById("accessMsg"),
+  };
+
+  var state = { token: localStorage.getItem(TOKEN_KEY) || "", left: 0, timer: null };
+
+  function fmt(n) { return String(n).padStart(6, "0"); }
+
+  function showLogin() {
+    els.loginCard.hidden = false;
+    els.keyCard.hidden = true;
+    if (state.timer) { clearInterval(state.timer); state.timer = null; }
+  }
+
+  function showKey() {
+    els.loginCard.hidden = true;
+    els.keyCard.hidden = false;
+  }
+
+  async function loadKey() {
+    if (!state.token) { showLogin(); return; }
+    try {
+      var r = await fetch("/api/admin/key", {
+        headers: { "Authorization": "Bearer " + state.token },
+        cache: "no-store",
+      });
+      if (r.status === 401) {
+        localStorage.removeItem(TOKEN_KEY);
+        state.token = "";
+        showLogin();
+        els.loginErr.textContent = "登录已过期，请重新登录";
+        return;
+      }
+      var d = await r.json();
+      if (!d || !d.ok) throw new Error((d && d.error) || "读取失败");
+      els.keyValue.textContent = fmt(d.key);
+      els.windowNo.textContent = "窗口 " + d.window;
+      if (els.accessKeyValue && d.access_key) {
+        els.accessKeyValue.textContent = fmt(d.access_key);
+        if (els.accessWindow) els.accessWindow.textContent = "固定";
+      }
+      state.left = d.expires_in;
+      paint();
+      showKey();
+      loadBlacklist();
+    } catch (e) {
+      els.loginErr.textContent = e.message || "网络错误";
+    }
+  }
+
+  function paint() {
+    els.countdown.textContent = state.left > 0 ? state.left : 0;
+    els.keyBar.style.width = Math.max(0, Math.min(100, (state.left / 60) * 100)) + "%";
+  }
+
+  function startTicker() {
+    if (state.timer) clearInterval(state.timer);
+    state.timer = setInterval(function () {
+      state.left -= 1;
+      if (state.left <= 0) {
+        loadKey();
+      } else {
+        paint();
+      }
+    }, 1000);
+  }
+
+  els.loginBtn.addEventListener("click", async function () {
+    var pwd = els.pwd.value.trim();
+    if (!pwd) { els.loginErr.textContent = "请输入口令"; return; }
+    els.loginBtn.disabled = true;
+    els.loginErr.textContent = "";
+    try {
+      var r = await fetch("/api/admin/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: pwd }),
+      });
+      var d = await r.json();
+      if (!r.ok || !d.ok) throw new Error((d && d.error) || "登录失败");
+      state.token = d.token;
+      localStorage.setItem(TOKEN_KEY, d.token);
+      els.pwd.value = "";
+      await loadKey();
+      startTicker();
+    } catch (e) {
+      els.loginErr.textContent = e.message || "登录失败";
+    } finally {
+      els.loginBtn.disabled = false;
+    }
+  });
+
+  els.pwd.addEventListener("keydown", function (e) {
+    if (e.key === "Enter") els.loginBtn.click();
+  });
+
+  els.refreshBtn.addEventListener("click", function () { loadKey(); });
+
+  if (els.saveAccessBtn) {
+    els.saveAccessBtn.addEventListener("click", async function () {
+      var v = (els.newAccessKey.value || "").trim();
+      els.accessMsg.textContent = "";
+      if (!/^\d{6}$/.test(v)) {
+        els.accessMsg.textContent = "必须是 6 位数字";
+        return;
+      }
+      if (!confirm("确定把访问密钥改成 " + v + " 吗？改完之后，所有已登录的设备都要用新密钥重新进入。")) return;
+      els.saveAccessBtn.disabled = true;
+      try {
+        var r = await fetch("/api/admin/access-key", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + state.token,
+          },
+          body: JSON.stringify({ access_key: v }),
+        });
+        var d = await r.json();
+        if (!d || !d.ok) throw new Error((d && d.error) || "保存失败");
+        els.accessKeyValue.textContent = d.access_key;
+        els.newAccessKey.value = "";
+        els.accessMsg.style.color = "#7be08a";
+        els.accessMsg.textContent = "已更新，请把新密钥发给需要访问的人";
+      } catch (e) {
+        els.accessMsg.style.color = "";
+        els.accessMsg.textContent = e.message || "网络错误";
+      } finally {
+        els.saveAccessBtn.disabled = false;
+      }
+    });
+  }
+
+  els.logoutBtn.addEventListener("click", function () {
+    localStorage.removeItem(TOKEN_KEY);
+    state.token = "";
+    showLogin();
+  });
+
+  async function loadBlacklist() {
+    if (!state.token || !els.blackList) return;
+    try {
+      var r = await fetch("/api/admin/blacklist", {
+        headers: { "Authorization": "Bearer " + state.token },
+        cache: "no-store",
+      });
+      var d = await r.json();
+      if (!d || !d.ok) return;
+      els.blackCard.hidden = false;
+      if (!d.items.length) {
+        els.blackList.innerHTML = '<p class="key-meta">暂无封禁记录</p>';
+        return;
+      }
+      els.blackList.innerHTML = d.items.map(function (it, idx) {
+        var dev = it.device || ("IP " + (it.ip || "-"));
+        var short = dev.length > 18 ? dev.slice(0, 8) + "…" + dev.slice(-4) : dev;
+        return '<div class="black-row">' +
+          '<div class="black-main"><b>' + short + '</b>' +
+          '<span class="black-sub">' + (it.ip || "-") + ' · ' + (it.reason || "") +
+          ' · ' + (it.time_str || "") + '</span></div>' +
+          '<button class="black-btn" data-dev="' + dev + '">解封</button></div>';
+      }).join("");
+    } catch (e) {}
+  }
+
+  if (els.blackList) {
+    els.blackList.addEventListener("click", async function (e) {
+      var btn = e.target.closest(".black-btn");
+      if (!btn || !state.token) return;
+      var dev = btn.getAttribute("data-dev");
+      btn.disabled = true;
+      btn.textContent = "解封中";
+      try {
+        var r = await fetch("/api/admin/blacklist/remove", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + state.token,
+          },
+          body: JSON.stringify({ device: dev }),
+        });
+        var d = await r.json();
+        if (d && d.ok) { loadBlacklist(); return; }
+      } catch (err) {}
+      btn.disabled = false;
+      btn.textContent = "解封";
+    });
+    els.blackRefresh.addEventListener("click", loadBlacklist);
+  }
+
+  els.keyValue.addEventListener("click", function () {
+    var t = els.keyValue.textContent.trim();
+    if (navigator.clipboard) navigator.clipboard.writeText(t).catch(function () {});
+  });
+
+  // 自动登录
+  if (state.token) { loadKey(); startTicker(); } else { showLogin(); }
+})();
+</script>
+</body>
+</html>
