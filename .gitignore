@@ -1,0 +1,30 @@
+# 运行期数据与密钥
+data/
+config.json
+*.bak-*
+*.log
+*.jsonl
+access-tokens.json
+blacklist.json
+statements.json
+
+# 构建产物
+*.exe
+*.apk
+*.dll
+*.pdb
+bin/
+obj/
+build/
+__pycache__/
+*.pyc
+
+# 大体积素材（自行放回）
+*.mp4
+*.zip
+banner.jpg
+banner.png
+
+# 系统
+.DS_Store
+Thumbs.db
