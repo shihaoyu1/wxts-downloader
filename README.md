@@ -26,6 +26,11 @@
 
 - Windows：`WxtsDownloader-x.y-win.exe`（免安装单文件）
 - Android：`WxtsDownloader-x.y-android.apk`（API 24+，装过旧版请先卸载，签名换过）
+## 界面
+
+![Windows 版](docs/windows.png)
+
+贴链接就自动探测（大小 / 是否支持分段 / 单连接速度 / 建议线程数），下完会显示分块数和平均速度。
 ## 实测
 
 测试环境：自带限速服务器（`tools/bench_server.py`），单个镜像整体限速 1.5 MB/s，每个连接速度在 80~360 KB/s 之间随机抖动，文件 64 MB。
