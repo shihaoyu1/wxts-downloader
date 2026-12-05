@@ -1,0 +1,581 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>妄想天使 · 文件保管所</title>
+  <meta name="theme-color" content="#140d1e">
+  <meta name="description" content="妄想天使 · 文件保管所：带图形验证码与访问保护的文件站，上传文件自动打包成 ZIP。">
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css?v=9">
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="svg-sprite" aria-hidden="true">
+    <symbol id="i-logo" viewBox="0 0 24 24">
+      <path d="M4.5 7.6 12 3.2l7.5 4.4v8.8L12 20.8l-7.5-4.4V7.6Z"/>
+      <path d="M12 3.2v6.1m0 0-1.7 1.7M12 9.3l1.7 1.7M12 12.7l-1.3 1.3M12 14l1.3 1.3"/>
+    </symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24">
+      <path d="M12 16V4m0 0 4.2 4.2M12 4 7.8 8.2"/>
+      <path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>
+    </symbol>
+    <symbol id="i-download" viewBox="0 0 24 24">
+      <path d="M12 4v12m0 0 4.2-4.2M12 16l-4.2-4.2"/>
+      <path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>
+    </symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24">
+      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>
+    </symbol>
+    <symbol id="i-file" viewBox="0 0 24 24">
+      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"/>
+      <path d="M14 3v5h5"/>
+    </symbol>
+    <symbol id="i-x" viewBox="0 0 24 24">
+      <path d="m6 6 12 12M18 6 6 18"/>
+    </symbol>
+    <symbol id="i-search" viewBox="0 0 24 24">
+      <circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/>
+    </symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24">
+      <path d="M20 11a8 8 0 1 0-.8 4"/><path d="M20 5v6h-6"/>
+    </symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24">
+      <path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 7l1 13h10l1-13M10 11v6M14 11v6"/>
+    </symbol>
+    <symbol id="i-back" viewBox="0 0 24 24">
+      <path d="m15 18-6-6 6-6"/>
+    </symbol>
+    <symbol id="i-arrow-right" viewBox="0 0 24 24">
+      <path d="M5 12h14m-5-5 5 5-5 5"/>
+    </symbol>
+    <symbol id="i-check" viewBox="0 0 24 24">
+      <path d="m5 13 4 4L19 7"/>
+    </symbol>
+    <symbol id="i-play" viewBox="0 0 24 24">
+      <path d="M8 5v14l11-7-11-7Z" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24">
+      <path d="M9 5v14M15 5v14"/>
+    </symbol>
+    <symbol id="i-sparkle" viewBox="0 0 24 24">
+      <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3Z"/>
+    </symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24">
+      <rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M15 5H6a2 2 0 0 0-2 2v9"/>
+    </symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24">
+      <rect x="5" y="10" width="14" height="10" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>
+    </symbol>
+  </svg>
+
+  <!-- 动态壁纸：两层 mask 分别让左右、上下边缘羽化 -->
+  <div class="wallpaper" aria-hidden="true">
+    <div class="wallpaper-mask-x">
+      <div class="wallpaper-mask-y">
+        <img class="wallpaper-poster" src="/static/media/poster.jpg" alt="">
+        <video id="bgVideo" class="wallpaper-video" autoplay muted loop playsinline preload="auto"
+               poster="/static/media/poster.jpg" tabindex="-1">
+          <source src="/static/media/background.mp4" type="video/mp4">
+        </video>
+        <div class="wallpaper-tint"></div>
+      </div>
+    </div>
+  </div>
+  <div class="noise" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <a class="brand" href="#/" aria-label="妄想天使 · 文件保管所首页">
+      <span class="brand-mark"><svg class="icon"><use href="#i-logo"></use></svg></span>
+      <span class="brand-text">妄想天使<small>文件保管所</small></span>
+    </a>
+    <div class="topbar-actions">
+      <button class="ghost-btn" id="bgToggle" type="button" aria-pressed="true" title="暂停动态壁纸">
+        <svg class="icon when-playing"><use href="#i-pause"></use></svg>
+        <svg class="icon when-paused"><use href="#i-play"></use></svg>
+        <span class="ghost-btn-label">动态壁纸</span>
+      </button>
+      <button class="lan-chip" id="lanChip" type="button" title="点击复制访问地址">
+        <span class="lan-dot"></span>
+        <span id="lanText">访问地址</span>
+        <svg class="icon icon-copy"><use href="#i-copy"></use></svg>
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <!-- 入口 -->
+    <section class="view view-home" id="view-home">
+      <div class="hero">
+        <p class="eyebrow"><span class="eyebrow-dot"></span>ANGELS OF DELUSION · 妄想天使</p>
+        <h1>让文件，<br>住进天使的<span class="grad-text">宝匣</span>。</h1>
+        <p class="hero-desc">把文件交给天使保管，重命名后自动封存；<br class="desktop-br">公网上的任何设备，都能打开取回。</p>
+        <div class="hero-meta">
+          <span><b id="homeCount">—</b> 份封存</span>
+          <span class="dot-sep"></span>
+          <span>已占用 <b id="homeSize">—</b></span>
+          <span class="dot-sep"></span>
+          <span class="status-live"><i></i> 服务在线</span>
+        </div>
+      </div>
+
+      <div class="entry-grid">
+        <button class="entry entry-upload" data-nav="#/upload" type="button">
+          <span class="entry-num">01</span>
+          <span class="entry-icon"><svg class="icon"><use href="#i-upload"></use></svg></span>
+          <span class="entry-body">
+            <strong>上传</strong>
+            <span>文件 / 文件夹 → 天使代为封存</span>
+          </span>
+          <span class="entry-arrow"><svg class="icon"><use href="#i-arrow-right"></use></svg></span>
+          <span class="entry-glow"></span>
+        </button>
+        <button class="entry entry-download" data-nav="#/download" type="button">
+          <span class="entry-num">02</span>
+          <span class="entry-icon"><svg class="icon"><use href="#i-download"></use></svg></span>
+          <span class="entry-body">
+            <strong>下载</strong>
+            <span>打开宝匣，取回你的存档</span>
+          </span>
+          <span class="entry-arrow"><svg class="icon"><use href="#i-arrow-right"></use></svg></span>
+          <span class="entry-glow"></span>
+        </button>
+        <a class="entry entry-multi" id="entryDownloader"
+           href="/static/tools/%E5%A4%9A%E7%BA%BF%E7%A8%8B%E4%B8%8B%E8%BD%BD%E5%99%A8.exe"
+           download style="grid-column:1 / -1;text-decoration:none;color:inherit">
+          <span class="entry-num">03</span>
+          <span class="entry-icon"><svg class="icon"><use href="#i-sparkle"></use></svg></span>
+          <span class="entry-body">
+            <strong id="dlTitle">多线程下载器 · Windows</strong>
+            <span id="dlDesc">单连接被限速时，多开几路把带宽拼起来 · EXE 14 KB 免安装</span>
+          </span>
+          <span class="entry-arrow"><svg class="icon"><use href="#i-arrow-right"></use></svg></span>
+          <span class="entry-glow"></span>
+        </a>
+      </div>
+
+      <script>
+        (function () {
+          var ua = navigator.userAgent || '';
+          var isAndroid = /Android/i.test(ua);
+          var isIOS = /iPhone|iPad|iPod/i.test(ua);
+          var isMobile = isAndroid || isIOS;
+          var a = document.getElementById('entryDownloader');
+          var t = document.getElementById('dlTitle');
+          var d = document.getElementById('dlDesc');
+          if (!a || !t || !d) return;
+          if (isAndroid) {
+            a.setAttribute('href', '/static/tools/%E5%A6%84%E6%83%B3%E5%A4%A9%E4%BD%BF%E4%B8%8B%E8%BD%BD%E5%99%A8.apk');
+            t.textContent = '多线程下载器 · 安卓';
+            d.textContent = 'APK 直接安装，16 条连接同时下 · 大小约 30 KB';
+          } else if (isIOS) {
+            a.setAttribute('href', 'javascript:void(0)');
+            a.removeAttribute('download');
+            t.textContent = '多线程下载器 · iOS';
+            d.textContent = 'iOS 不允许安装第三方下载器，请用 Safari 直接下载，或改用安卓设备';
+            a.addEventListener('click', function (e) {
+              e.preventDefault();
+              alert('iOS 系统不允许安装这类下载器。\n可以用 Safari 直接下载，速度会受单连接限制。');
+            });
+          }
+        })();
+      </script>
+
+      <p class="home-hint"><svg class="icon"><use href="#i-sparkle"></use></svg>
+        小提示：把文件直接拖到「献纳」页也可以，取个好听的名字再封存。
+      </p>
+
+      <!-- 更新通知 -->
+      <div class="panel changelog-panel" style="margin-top:18px">
+        <div class="changelog-head">
+          <h3 style="margin:0">更新日志</h3>
+          <span class="changelog-badge" id="changelogLatest">—</span>
+        </div>
+        <div id="changelogList" class="changelog-list">
+          <p class="key-meta">读取中…</p>
+        </div>
+      </div>
+      <style>
+        .changelog-panel { padding-top: 16px; }
+        .changelog-head {
+          display: flex; align-items: center; gap: 10px;
+          margin-bottom: 6px;
+        }
+        .changelog-badge {
+          font-size: 12px; padding: 3px 10px; border-radius: 999px;
+          color: #ffd9f4;
+          background: linear-gradient(135deg, rgba(124,76,200,.55), rgba(214,92,190,.55));
+          border: 1px solid rgba(214,92,190,.45);
+        }
+        .changelog-list { display: flex; flex-direction: column; gap: 14px; margin-top: 10px; }
+        .log-item { border-left: 2px solid rgba(160,120,220,.28); padding-left: 14px; }
+        .log-meta { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
+        .log-ver {
+          font-size: 12.5px; font-weight: 700; color: #f0dcff;
+          padding: 2px 9px; border-radius: 6px;
+          background: rgba(160,120,220,.18); border: 1px solid rgba(160,120,220,.35);
+        }
+        .log-date { font-size: 12px; color: #9c86b8; }
+        .log-tag-new {
+          font-size: 11px; color: #7be08a; border: 1px solid rgba(123,224,138,.45);
+          border-radius: 999px; padding: 1px 7px;
+        }
+        .log-item ul { margin: 0; padding-left: 18px; }
+        .log-item li { font-size: 13px; line-height: 1.75; color: #cfc0e4; }
+        .log-old { opacity: .62; }
+      </style>
+      <script>
+        (function () {
+          var list = document.getElementById('changelogList');
+          var badge = document.getElementById('changelogLatest');
+          if (!list) return;
+          fetch('/static/tools/changelog.json', { cache: 'no-store' })
+            .then(function (r) { return r.json(); })
+            .then(function (data) {
+              var items = (data && data.entries) || [];
+              if (!items.length) { list.innerHTML = '<p class="key-meta">暂无更新记录</p>'; return; }
+              if (badge) badge.textContent = '最新 ' + items[0].version;
+              var html = '';
+              items.forEach(function (e, idx) {
+                html += '<div class="log-item' + (idx > 2 ? ' log-old' : '') + '">';
+                html += '<div class="log-meta"><span class="log-ver">v' + e.version + '</span>';
+                if (idx === 0) html += '<span class="log-tag-new">最新</span>';
+                html += '<span class="log-date">' + e.date + '</span></div>';
+                html += '<ul>';
+                (e.items || []).forEach(function (it) {
+                  html += '<li>' + it + '</li>';
+                });
+                html += '</ul></div>';
+              });
+              list.innerHTML = html;
+            })
+            .catch(function () {
+              list.innerHTML = '<p class="key-meta">更新日志读取失败</p>';
+            });
+        })();
+      </script>
+
+      <!-- 免责声明 -->
+      <div class="panel disclaimer-panel" style="margin-top:18px" id="disclaimer">
+        <details>
+          <summary>
+            <strong>免责声明</strong>
+            <span class="key-meta">个人爱好作品 · 与《绝区零》官方无关</span>
+          </summary>
+          <div class="disclaimer-body">
+            <p>本站（公网文件站）以及配套的「妄想天使 · 多线程下载器」（Windows 版 / Android 版），
+              均为个人爱好者出于对《绝区零》中「妄想天使」（Angels of Delusion）的喜爱而制作的
+              <strong>非商业作品</strong>，不是官方产品，也不代表任何官方立场。</p>
+            <ol>
+              <li><strong>与版权方无关</strong>：本站与软件与米哈游 / HoYoverse 及《绝区零》官方
+                没有任何隶属、合作、赞助或授权关系。</li>
+              <li><strong>无意侵权</strong>：名称、图标、横幅中出现的角色形象等，其著作权归原权利人所有。
+                我们仅出于个人欣赏与非商业展示使用，绝无冒用、抄袭或侵犯任何权利的意图。</li>
+              <li><strong>不提供游戏资源</strong>：本站只是自用的文件暂存与传输工具，
+                不提供、不传播游戏本体、破解补丁或任何付费内容。</li>
+              <li><strong>权利主张</strong>：若权利人认为本站或软件中的任何内容不妥，
+                请通过邮箱 <a href="mailto:3042159810@qq.com">3042159810@qq.com</a> 联系作者，
+                我们会在第一时间删除或替换相关内容。</li>
+              <li><strong>使用风险自负</strong>：本站与软件按「现状」提供，不对可用性、安全性作任何担保，
+                下载与使用所产生的风险由使用者自行承担。</li>
+            </ol>
+            <p class="key-meta">联系邮箱：<a href="mailto:3042159810@qq.com">3042159810@qq.com</a></p>
+            <p class="key-meta">如有冒犯，还请见谅 —— 我们只是单纯喜欢这个企划。</p>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- 上传 -->
+    <section class="view view-page" id="view-upload" hidden>
+      <div class="page-head">
+        <a class="back-link" href="#/"><svg class="icon"><use href="#i-back"></use></svg>返回首页</a>
+        <p class="eyebrow">01 / OFFERING</p>
+        <h2>献纳封存</h2>
+        <p>选择文件或文件夹，为它取一个名字，剩下的交给天使保管。</p>
+      </div>
+
+      <div class="panel upload-panel">
+        <div class="panel-head">
+          <div class="tabs" role="tablist" aria-label="上传类型">
+            <button class="tab is-active" data-kind="files" type="button" role="tab" aria-selected="true">
+              <svg class="icon"><use href="#i-file"></use></svg>文件
+            </button>
+            <button class="tab" data-kind="folder" type="button" role="tab" aria-selected="false">
+              <svg class="icon"><use href="#i-folder"></use></svg>文件夹
+            </button>
+          </div>
+          <span class="auto-badge"><svg class="icon"><use href="#i-lock"></use></svg>自动封存为 ZIP</span>
+        </div>
+
+        <div class="dropzone" id="dropzone" role="button" tabindex="0" aria-label="选择文件">
+          <div class="dropzone-icon"><svg class="icon"><use href="#i-upload"></use></svg></div>
+          <p class="drop-title" id="dropTitle">把文件交给天使，或点击选择</p>
+          <p class="drop-sub" id="dropSub">支持多选 · 自动打包 · 不压缩画质</p>
+          <input type="file" id="fileInput" multiple hidden>
+          <input type="file" id="folderInput" webkitdirectory directory multiple hidden>
+        </div>
+
+        <div class="selection" id="selection" hidden>
+          <div class="selection-head">
+            <span class="selection-icon" id="selectionIcon"><svg class="icon"><use href="#i-file"></use></svg></span>
+            <div class="selection-info">
+              <strong id="selectionName">—</strong>
+              <span id="selectionMeta">—</span>
+            </div>
+            <button class="icon-btn" id="clearSelection" type="button" title="清空选择" aria-label="清空选择">
+              <svg class="icon"><use href="#i-x"></use></svg>
+            </button>
+          </div>
+
+          <label class="rename-label" for="renameInput">为这次上传重命名 <em>必填</em></label>
+          <div class="rename-box">
+            <input id="renameInput" type="text" maxlength="120" autocomplete="off" spellcheck="false"
+                   placeholder="输入新名称">
+            <span class="rename-suffix" id="renameSuffix">.zip</span>
+          </div>
+          <p class="rename-hint" id="renameHint">取一个天使也记得住的名字。</p>
+          <p class="field-error" id="nameError" hidden></p>
+
+          <div class="upload-actions">
+            <button class="btn btn-primary" id="uploadBtn" type="button" disabled>
+              <svg class="icon"><use href="#i-upload"></use></svg>开始献纳封存
+            </button>
+            <span class="upload-note"><svg class="icon"><use href="#i-lock"></use></svg>文件只保存在这台电脑上</span>
+          </div>
+        </div>
+
+        <div class="progress-card" id="progressCard" hidden aria-live="polite">
+          <div class="progress-top"><strong id="progressTitle">上传中…</strong><span id="progressPercent">0%</span></div>
+          <div class="progress-track"><div class="progress-bar" id="progressBar"></div></div>
+          <p class="progress-detail" id="progressDetail">正在连接服务器…</p>
+        </div>
+
+        <div class="result-card" id="resultCard" hidden>
+          <span class="result-icon"><svg class="icon"><use href="#i-check"></use></svg></span>
+          <div class="result-info">
+            <strong>打包完成</strong>
+            <span id="resultName">—</span>
+          </div>
+          <div class="result-actions">
+            <a class="btn btn-small btn-primary" id="resultDownload" href="#" download>
+              <svg class="icon"><use href="#i-download"></use></svg>下载
+            </a>
+            <button class="btn btn-small btn-ghost" id="uploadAgain" type="button">再传一个</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 下载 -->
+    <section class="view view-page" id="view-download" hidden>
+      <div class="page-head page-head-row">
+        <div>
+          <a class="back-link" href="#/"><svg class="icon"><use href="#i-back"></use></svg>返回首页</a>
+          <p class="eyebrow">02 / TREASURY</p>
+          <h2>宝匣</h2>
+          <p>所有被封存的存档都在这里，点一下即可取回。</p>
+        </div>
+        <button class="btn btn-ghost" id="refreshBtn" type="button">
+          <svg class="icon"><use href="#i-refresh"></use></svg>刷新
+        </button>
+      </div>
+
+      <div class="panel list-panel">
+        <div class="list-toolbar">
+          <label class="search-box">
+            <svg class="icon"><use href="#i-search"></use></svg>
+            <input id="searchInput" type="search" placeholder="搜索压缩包…" autocomplete="off">
+          </label>
+          <div class="list-stats"><b id="listCount">0</b> 个文件包 · <span id="listSize">0 B</span></div>
+        </div>
+
+        <div class="zip-list" id="zipList"></div>
+
+        <div class="empty-state" id="emptyState" hidden>
+          <div class="empty-orb"><svg class="icon"><use href="#i-folder"></use></svg></div>
+          <strong id="emptyTitle">宝匣还是空的</strong>
+          <p id="emptyDesc">献上第一份文件，它会安静地躺在这里。</p>
+          <a class="btn btn-primary btn-small" id="emptyAction" href="#/upload">去献纳</a>
+        </div>
+      </div>
+
+      <div class="panel tool-panel" style="margin-top:14px">
+        <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap">
+          <img src="/static/tools/icon.png" alt="" width="56" height="56"
+               style="border-radius:14px;flex:0 0 auto">
+          <div style="flex:1;min-width:220px">
+            <h3 style="margin:0 0 4px">妄想天使 · 多线程下载器</h3>
+            <p style="margin:0;opacity:.78;line-height:1.6">
+              隧道和中转节点都是按<strong>单条连接</strong>限速的。
+              这个下载器把文件切成多段、同时开十几条连接取回，把带宽拼起来。
+            </p>
+          </div>
+        </div>
+
+        <div class="tool-features">
+          <span>⚡ 16 条连接并行</span>
+          <span>📦 分段 + 失败重试</span>
+          <span>🎯 自动续传大小校验</span>
+          <span>🪶 Windows 106 KB / 安卓 34 KB</span>
+        </div>
+
+        <p style="margin:14px 0 6px;opacity:.78;line-height:1.7">
+          ① 按你的设备下载安装包（电脑选 EXE，安卓选 APK）<br>
+          ② 在上方任意文件的右侧点「<strong>多线程</strong>」，链接会自动复制（30 分钟有效）<br>
+          ③ 打开下载器，粘贴链接，开始
+        </p>
+
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px">
+          <a class="btn btn-primary btn-small" id="btnExe"
+             href="/static/tools/%E5%A4%9A%E7%BA%BF%E7%A8%8B%E4%B8%8B%E8%BD%BD%E5%99%A8.exe" download>
+            Windows · EXE
+          </a>
+          <a class="btn btn-ghost btn-small" id="btnApk"
+             href="/static/tools/%E5%A6%84%E6%83%B3%E5%A4%A9%E4%BD%BF%E4%B8%8B%E8%BD%BD%E5%99%A8.apk" download>
+            安卓 · APK
+          </a>
+        </div>
+        <p class="key-meta" style="margin-top:10px">
+          两个安装包同一套逻辑、同一个图标。EXE 双击即用；APK 装完桌面有图标。
+        </p>
+        <p class="key-meta" id="toolVer" style="margin-top:6px">当前版本：读取中…</p>
+        <script>
+          (function () {
+            var el = document.getElementById('toolVer');
+            if (!el) return;
+            fetch('/api/tool-version', { cache: 'no-store' })
+              .then(function (r) { return r.json(); })
+              .then(function (d) {
+                if (!d || !d.ok) throw new Error('x');
+                el.textContent = '当前版本：Windows ' + d.windows.version +
+                  '（' + Math.round(d.windows.size / 1024) + ' KB） · 安卓 ' +
+                  d.android.version + '（' + Math.round(d.android.size / 1024) + ' KB）';
+              })
+              .catch(function () { el.textContent = '当前版本：读取失败'; });
+          })();
+        </script>
+      </div>
+      <style>
+        .tool-panel { position: relative; }
+        .tool-features { display:flex; flex-wrap:wrap; gap:8px; margin-top:14px; }
+        .tool-features span {
+          font-size: 12.5px; padding: 5px 10px; border-radius: 999px;
+          background: rgba(160,120,220,.12); border: 1px solid rgba(160,120,220,.28);
+          color: #cbb7e6;
+        }
+      </style>
+      <script>
+        (function () {
+          var ua = navigator.userAgent || '';
+          var exe = document.getElementById('btnExe');
+          var apk = document.getElementById('btnApk');
+          if (!exe || !apk) return;
+          if (/Android/i.test(ua)) {
+            exe.className = 'btn btn-ghost btn-small';
+            apk.className = 'btn btn-primary btn-small';
+            apk.textContent = '安卓 · APK（推荐你这个设备）';
+          } else if (/iPhone|iPad|iPod/i.test(ua)) {
+            apk.className = 'btn btn-ghost btn-small';
+            apk.textContent = '安卓 · APK（iOS 不支持）';
+            apk.addEventListener('click', function (e) {
+              e.preventDefault();
+              alert('iOS 系统不允许安装这类下载器。');
+            });
+          }
+        })();
+      </script>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>妄想天使 · 文件保管所</span>
+    <span class="footer-right">封存于 <code>data/zips</code></span>
+  </footer>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <dialog class="modal" id="confirmDialog">
+    <form method="dialog">
+      <span class="modal-icon"><svg class="icon"><use href="#i-trash"></use></svg></span>
+      <h3>删除这个压缩包？</h3>
+      <p id="confirmText">删除后无法恢复。</p>
+      <input class="key-input" id="deleteKeyInput" type="text" inputmode="numeric"
+             maxlength="6" autocomplete="off" placeholder="输入 6 位删除密钥" hidden>
+      <p class="key-hint" id="deleteKeyHint" hidden>密钥向管理员索取，每 60 秒自动更换</p>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" value="cancel">取消</button>
+        <button class="btn btn-danger" value="confirm">删除</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 访问密钥门禁 -->
+  <div class="gate" id="accessGate" aria-hidden="false" data-captcha-token="__CAPTCHA_TOKEN__">
+    <div class="gate-bg"></div>
+    <div class="gate-card">
+      <div class="gate-badge"><span class="gate-dot"></span>ANGEL&#39;S KEEP</div>
+      <h2 class="gate-title">访问验证</h2>
+      <p class="gate-sub">本站已开启人机验证 + 访问保护。<br>先输入图中字符，再输入 <b>当天 6 位访问密钥</b>。</p>
+      <form class="gate-field" id="gateForm" method="POST" action="/access-login">
+        <input type="hidden" name="captcha_token" value="__CAPTCHA_TOKEN__">
+        <div class="cap-row">
+          <div class="cap-img" id="captchaBox" aria-label="人机验证图片">
+            <img id="captchaImg" alt="人机验证" src="/api/captcha.png?token=__CAPTCHA_URL__">
+          </div>
+          <a class="cap-refresh" href="/" title="换一张">↻</a>
+        </div>
+        <input class="gate-input cap-input" id="captchaInput" name="captcha_answer" type="text"
+               maxlength="5" autocomplete="off" autocapitalize="characters" spellcheck="false"
+               placeholder="输入图中字符">
+        <input class="gate-input" id="accessKey" name="access_key" type="text" inputmode="numeric"
+               maxlength="6" autocomplete="off" spellcheck="false" placeholder="······">
+        <button class="gate-btn" id="accessEnter" type="submit">
+          <span>进入站点</span>
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M5 12h14M13 6l6 6-6 6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </form>
+      <p class="gate-msg" id="accessMsg">__GATE_ERROR__</p>
+      <p class="gate-foot">密钥固定不变 · 输入错误需等待 1 秒</p>
+    </div>
+  </div>
+
+  <!-- 在线设备数：每 10 秒刷新；只显示数量，不暴露具体设备信息 -->
+  <div id="activeBadge" class="active-badge" title="最近 5 分钟内访问过本站的设备数">
+    <span class="dot"></span><span id="activeNum">-</span> 台在线
+  </div>
+  <style>
+    .active-badge{position:fixed;top:14px;right:14px;z-index:60;display:flex;align-items:center;gap:7px;
+      padding:6px 12px;border-radius:999px;font-size:13px;line-height:1;user-select:none;
+      background:rgba(20,13,30,.72);color:#cbb7e6;border:1px solid rgba(160,120,220,.35);
+      -webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}
+    .active-badge .dot{width:7px;height:7px;border-radius:50%;background:#7be08a;box-shadow:0 0 6px #7be08a}
+    @media (max-width:640px){ .active-badge{top:10px;right:10px;font-size:12px;padding:5px 10px} }
+  </style>
+  <script>
+    (function () {
+      var num = document.getElementById('activeNum');
+      var badge = document.getElementById('activeBadge');
+      if (!num) return;
+      function tick() {
+        fetch('/api/active', { cache: 'no-store' })
+          .then(function (r) { return r.json(); })
+          .then(function (d) {
+            if (d && d.ok) {
+              num.textContent = d.count;
+              badge.title = '最近 ' + Math.round((d.window_sec || 300) / 60) + ' 分钟内访问过本站的设备数';
+            } else {
+              num.textContent = '?';
+            }
+          })
+          .catch(function () { num.textContent = '?'; });
+      }
+      tick();
+      setInterval(tick, 10000);
+    })();
+  </script>
+
+  <script src="/static/app.js?v=13"></script>
+</body>
+</html>
