@@ -59,12 +59,12 @@ import javax.net.ssl.X509TrustManager;
 
 /* JADX INFO: loaded from: classes.dex */
 public class MainActivity extends Activity {
-    public static final String AppVersion = "2.4";
+    public static final String AppVersion = "2.5";
     private static final int REQ_PICK_DIR = 1001;
     private static final int DEFAULT_THREADS = 16;
     /** 可选连接数：普通 / 极限 / 过载 */
     private static final String[] THREAD_CHOICES = new String[]{
-            "8", "16", "24", "32", "48", "64", "96 极限", "128 极限", "192 过载", "256 过载"
+            "8", "16", "24", "32", "48", "64", "96 极限", "128 极限", "192 过载·畜生模式", "256 过载·家里没矿的可以试"
     };
     private static final int[] THREAD_VALUES = new int[]{8, 16, 24, 32, 48, 64, 96, 128, 192, 256};
     /** 写死的站点地址：没下载过也能查更新；隧道节点换了两条都能试 */
@@ -125,7 +125,7 @@ public class MainActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(BG);
+        root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0xFF2C1642, 0xFF140D1E}));
 
         // ── 顶部横幅：和 Windows 版同一张图 ──
         FrameLayout header = new FrameLayout(this);
@@ -169,7 +169,7 @@ public class MainActivity extends Activity {
         this.urlInput.setSingleLine(false);
         this.urlInput.setMinLines(3);
         this.urlInput.setGravity(Gravity.TOP | Gravity.START);
-        this.urlInput.setBackground(roundBg(CARD, 12, 0x331E1230, 1));
+        this.urlInput.setBackground(glassBg(12));
         this.urlInput.setPadding(dp(12), dp(10), dp(12), dp(10));
         body.addView(this.urlInput, lp(0, 0, 0));
 
@@ -210,7 +210,7 @@ public class MainActivity extends Activity {
         };
         threadAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         this.threadSpinner.setAdapter(threadAdapter);
-        this.threadSpinner.setBackground(roundBg(CARD, 10, 0x331E1230, 1));
+        this.threadSpinner.setBackground(glassBg(10));
         LinearLayout.LayoutParams spinLp = new LinearLayout.LayoutParams(0, dp(38), 1.0f);
         spinLp.leftMargin = dp(10);
         row1.addView(this.threadSpinner, spinLp);
@@ -218,7 +218,7 @@ public class MainActivity extends Activity {
         this.startBtn.setText("开始下载");
         this.startBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         this.startBtn.setTextColor(0xFFFFFFFF);
-        this.startBtn.setBackground(roundBg(0xFF7C4CC8, 12, 0xFFD65CBE, 1));
+        this.startBtn.setBackground(accentGlassBg(12));
         LinearLayout.LayoutParams startLp = new LinearLayout.LayoutParams(dp(112), dp(40));
         startLp.leftMargin = dp(10);
         row1.addView(this.startBtn, startLp);
@@ -256,7 +256,7 @@ public class MainActivity extends Activity {
         folderBtn.setText("选择文件夹");
         folderBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         folderBtn.setTextColor(TXT);
-        folderBtn.setBackground(roundBg(CARD, 10, 0x33D65CBE, 1));
+        folderBtn.setBackground(glassBg(10));
         folderBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -268,7 +268,7 @@ public class MainActivity extends Activity {
         updateBtn.setText("检查更新");
         updateBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         updateBtn.setTextColor(TXT);
-        updateBtn.setBackground(roundBg(CARD, 10, 0x33D65CBE, 1));
+        updateBtn.setBackground(glassBg(10));
         updateBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -291,7 +291,7 @@ public class MainActivity extends Activity {
         this.statusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         body.addView(this.statusText, lp(0, 0, 8));
         this.logScroll = new ScrollView(this);
-        this.logScroll.setBackground(roundBg(0xFF170F22, 10, 0x221E1230, 1));
+        this.logScroll.setBackground(glassBg(12));
         this.logScroll.setPadding(dp(10), dp(10), dp(10), dp(10));
         this.logText = new TextView(this);
         this.logText.setTextColor(0xFF9C86B8);
@@ -378,6 +378,23 @@ private static final String DISCLAIMER =
                 .setMessage(DISCLAIMER)
                 .setPositiveButton("知道了", null)
                 .show();
+    }
+    /** 液态玻璃：半透明白 + 顶部更亮 + 细亮边 */
+    private GradientDrawable glassBg(int radiusDp) {
+        GradientDrawable d = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x3DFFFFFF, 0x1AFFFFFF, 0x26FFFFFF});
+        d.setCornerRadius(dp(radiusDp));
+        d.setStroke(dp(1), 0x55FFE2FF);
+        return d;
+    }
+
+    /** 主按钮的玻璃：紫粉渐变 + 高光边 */
+    private GradientDrawable accentGlassBg(int radiusDp) {
+        GradientDrawable d = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xE88C56D4, 0xD05A2B96, 0xC84A2482});
+        d.setCornerRadius(dp(radiusDp));
+        d.setStroke(dp(1), 0xAAFFE2FF);
+        return d;
     }
     private GradientDrawable roundBg(int color, int radiusDp, int strokeColor, int strokeWidthDp) {
         GradientDrawable d = new GradientDrawable();
