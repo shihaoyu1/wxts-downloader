@@ -153,7 +153,7 @@ public class MainForm : Form
         threadBox.DropDownStyle = ComboBoxStyle.DropDownList;
         threadBox.Items.AddRange(new object[] {
             "8", "16", "24", "32", "48", "64",
-            "96 极限", "128 极限", "192 过载·畜生模式", "256 过载·家里没矿的可以试"
+            "96 极限", "128 极限", "192 过载·畜生模式", "256 过载·家里没浮木的，可以试试"
         });
         threadBox.SelectedIndex = 1;
         threadBox.Width = 92;
