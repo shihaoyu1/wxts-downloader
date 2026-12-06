@@ -54,7 +54,7 @@ public class MainForm : Form
     private readonly List<HttpWebRequest> activeRequests = new List<HttpWebRequest>();
     private Image banner;
     private const int BannerH = 138;
-    public const string AppVersion = "2.5";
+    public const string AppVersion = "2.6";
     private TextBox saveDirBox;
     private GlassButton browseBtn;
     private GlassButton updateBtn;
@@ -156,16 +156,17 @@ public class MainForm : Form
             "96 极限", "128 极限", "192 过载·畜生模式", "256 过载·家里没浮木的，可以试试"
         });
         threadBox.SelectedIndex = 1;
-        threadBox.Width = 92;
+        threadBox.Width = 104;
         threadBox.Location = new Point(pad + 56, y);
         threadBox.BackColor = Card;
         threadBox.ForeColor = TextMain;
+        threadBox.DropDownWidth = 210;   // 下拉里要放下「256 过载·家里没浮木的，可以试试」
         Controls.Add(threadBox);
 
         sslBtn = new GlassButton();
-        sslBtn.Width = 178;
+        sslBtn.Width = 172;
         sslBtn.Height = 26;
-        sslBtn.Location = new Point(pad + 158, y - 1);
+        sslBtn.Location = new Point(pad + 172, y - 1);
         sslBtn.Text = SslLabel(sslMode);
         StyleGhost(sslBtn);
         sslBtn.Click += delegate
