@@ -64,7 +64,7 @@ public class MainActivity extends Activity {
     private static final int DEFAULT_THREADS = 16;
     /** 可选连接数：普通 / 极限 / 过载 */
     private static final String[] THREAD_CHOICES = new String[]{
-            "8", "16", "24", "32", "48", "64", "96 极限", "128 极限", "192 过载·畜生模式", "256 过载·家里没矿的可以试"
+            "8", "16", "24", "32", "48", "64", "96 极限", "128 极限", "192 过载·畜生模式", "256 过载·家里没浮木的，可以试试"
     };
     private static final int[] THREAD_VALUES = new int[]{8, 16, 24, 32, 48, 64, 96, 128, 192, 256};
     /** 写死的站点地址：没下载过也能查更新；隧道节点换了两条都能试 */
