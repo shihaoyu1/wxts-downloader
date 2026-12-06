@@ -36,8 +36,8 @@ public class MainForm : Form
 
     private TextBox urlBox;
     private ComboBox threadBox;
-    private Button startBtn;
-    private Button sslBtn;
+    private GlassButton startBtn;
+    private GlassButton sslBtn;
     private Label probeLabel;
     private Label disclaimerLink;
     private System.Windows.Forms.Timer probeTimer;
@@ -54,10 +54,10 @@ public class MainForm : Form
     private readonly List<HttpWebRequest> activeRequests = new List<HttpWebRequest>();
     private Image banner;
     private const int BannerH = 138;
-    public const string AppVersion = "2.4";
+    public const string AppVersion = "2.5";
     private TextBox saveDirBox;
-    private Button browseBtn;
-    private Button updateBtn;
+    private GlassButton browseBtn;
+    private GlassButton updateBtn;
     private static readonly string SettingsDir =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "WxtsDownloader");
     private static readonly string SettingsFile = Path.Combine(SettingsDir, "settings.ini");
@@ -153,7 +153,7 @@ public class MainForm : Form
         threadBox.DropDownStyle = ComboBoxStyle.DropDownList;
         threadBox.Items.AddRange(new object[] {
             "8", "16", "24", "32", "48", "64",
-            "96 极限", "128 极限", "192 过载", "256 过载"
+            "96 极限", "128 极限", "192 过载·畜生模式", "256 过载·家里没矿的可以试"
         });
         threadBox.SelectedIndex = 1;
         threadBox.Width = 92;
@@ -162,7 +162,7 @@ public class MainForm : Form
         threadBox.ForeColor = TextMain;
         Controls.Add(threadBox);
 
-        sslBtn = new Button();
+        sslBtn = new GlassButton();
         sslBtn.Width = 178;
         sslBtn.Height = 26;
         sslBtn.Location = new Point(pad + 158, y - 1);
@@ -178,7 +178,7 @@ public class MainForm : Form
         };
         Controls.Add(sslBtn);
 
-        startBtn = new Button();
+        startBtn = new GlassButton();
         startBtn.Text = "开始下载";
         startBtn.Width = 100;
         startBtn.Height = 30;
@@ -207,7 +207,7 @@ public class MainForm : Form
         Controls.Add(saveDirBox);
 
         int bx = pad + 56 + saveDirBox.Width + 6;
-        browseBtn = new Button();
+        browseBtn = new GlassButton();
         browseBtn.Text = "浏览…";
         browseBtn.Width = 68;
         browseBtn.Height = 26;
@@ -228,7 +228,7 @@ public class MainForm : Form
         };
         Controls.Add(browseBtn);
 
-        updateBtn = new Button();
+        updateBtn = new GlassButton();
         updateBtn.Text = "检查更新";
         updateBtn.Width = 86;
         updateBtn.Height = 26;
@@ -320,24 +320,21 @@ public class MainForm : Form
         MessageBox.Show(this, DisclaimerText, "免责声明", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
-    private void StyleButton(Button b)
+    private void StyleButton(GlassButton b)
     {
-        b.FlatStyle = FlatStyle.Flat;
-        b.FlatAppearance.BorderSize = 0;
-        b.BackColor = Accent2;
-        b.ForeColor = Color.White;
+        GlassButton gb = b as GlassButton;
+        if (gb != null) gb.Primary = true;
         b.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+        b.ForeColor = Color.White;
         b.Cursor = Cursors.Hand;
     }
 
-    private void StyleGhost(Button b)
+    private void StyleGhost(GlassButton b)
     {
-        b.FlatStyle = FlatStyle.Flat;
-        b.FlatAppearance.BorderColor = Color.FromArgb(90, 70, 120);
-        b.FlatAppearance.BorderSize = 1;
-        b.BackColor = Color.FromArgb(40, 28, 58);
-        b.ForeColor = Color.FromArgb(220, 200, 240);
+        GlassButton gb = b as GlassButton;
+        if (gb != null) gb.Primary = false;
         b.Font = new Font("Microsoft YaHei UI", 9f);
+        b.ForeColor = Color.FromArgb(228, 210, 246);
         b.Cursor = Cursors.Hand;
     }
 
@@ -521,6 +518,69 @@ public class MainForm : Form
 
 
     /// 把 Windows 标题栏切成深色，跟界面统一（Win10 1809+ 支持）
+    /// 窗口底：深紫渐变 + 两团柔光，给上面的玻璃控件当底
+    protected override void OnPaintBackground(PaintEventArgs e)
+    {
+        Rectangle r = ClientRectangle;
+        if (r.Width <= 0 || r.Height <= 0) { base.OnPaintBackground(e); return; }
+        using (LinearGradientBrush br = new LinearGradientBrush(r,
+            Color.FromArgb(40, 21, 63), Color.FromArgb(13, 8, 20), LinearGradientMode.Vertical))
+            e.Graphics.FillRectangle(br, r);
+        using (SolidBrush glow = new SolidBrush(Color.FromArgb(32, 214, 92, 190)))
+            e.Graphics.FillEllipse(glow, r.Width / 2 - 300, -220, 600, 420);
+        using (SolidBrush glow2 = new SolidBrush(Color.FromArgb(24, 124, 76, 200)))
+            e.Graphics.FillEllipse(glow2, -200, r.Height - 280, 560, 460);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        if (banner != null)
+        {
+            Graphics g = e.Graphics;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.DrawImage(banner, new Rectangle(0, 0, ClientSize.Width, BannerH));
+            // 底部再叠一层渐变，保证标题文字压得住花纹
+            Rectangle fade = new Rectangle(0, BannerH - 74, ClientSize.Width, 74);
+            using (LinearGradientBrush br = new LinearGradientBrush(fade,
+                Color.FromArgb(0, Bg), Color.FromArgb(235, Bg), 90f))
+            {
+                g.FillRectangle(br, fade);
+            }
+        }
+        // 给输入框 / 日志区各套一张「玻璃卡片」
+        DrawGlassCard(e.Graphics, urlBox);
+        DrawGlassCard(e.Graphics, logBox);
+    }
+
+    private static void DrawGlassCard(Graphics g, Control c)
+    {
+        if (c == null || !c.Visible) return;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        Rectangle r = new Rectangle(c.Left - 8, c.Top - 8, c.Width + 16, c.Height + 16);
+        using (GraphicsPath path = RoundPath(r, 14))
+        {
+            using (LinearGradientBrush fill = new LinearGradientBrush(r,
+                Color.FromArgb(30, 255, 255, 255), Color.FromArgb(12, 255, 255, 255),
+                LinearGradientMode.Vertical))
+                g.FillPath(fill, path);
+            using (Pen pen = new Pen(Color.FromArgb(70, 255, 226, 255), 1f))
+                g.DrawPath(pen, path);
+        }
+    }
+
+    private static GraphicsPath RoundPath(Rectangle r, int radius)
+    {
+        GraphicsPath p = new GraphicsPath();
+        int d = Math.Max(2, radius * 2);
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+
     private void TryDarkTitleBar()
     {
         try
@@ -547,23 +607,6 @@ public class MainForm : Form
         catch { }
     }
 
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        base.OnPaint(e);
-        if (banner != null)
-        {
-            Graphics g = e.Graphics;
-            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            g.DrawImage(banner, new Rectangle(0, 0, ClientSize.Width, BannerH));
-            // 底部再叠一层渐变，保证标题文字压得住花纹
-            Rectangle fade = new Rectangle(0, BannerH - 74, ClientSize.Width, 74);
-            using (LinearGradientBrush br = new LinearGradientBrush(fade,
-                Color.FromArgb(0, Bg), Color.FromArgb(235, Bg), 90f))
-            {
-                g.FillRectangle(br, fade);
-            }
-        }
-    }
 
     [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
@@ -1245,6 +1288,77 @@ public class ProgressPanel : Panel
         GraphicsPath p = new GraphicsPath();
         if (d >= r.Height) d = r.Height - 1;
         if (d < 2) d = 2;
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+}
+
+/// <summary>液态玻璃风格按钮：半透明渐变 + 顶部高光 + 细亮边，鼠标悬停会更透一点</summary>
+public class GlassButton : Control
+{
+    public bool Primary = true;
+    public int Radius = 11;
+    private bool hover;
+
+    public GlassButton()
+    {
+        SetStyle(ControlStyles.SupportsTransparentBackColor |
+                 ControlStyles.UserPaint |
+                 ControlStyles.AllPaintingInWmPaint |
+                 ControlStyles.OptimizedDoubleBuffer |
+                 ControlStyles.ResizeRedraw, true);
+        BackColor = Color.Transparent;
+        ForeColor = Color.White;
+        Cursor = Cursors.Hand;
+    }
+
+    protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); Invalidate(); }
+    protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); Invalidate(); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
+        bool down = Capture && ClientRectangle.Contains(PointToClient(Cursor.Position));
+        using (GraphicsPath path = Round(r, Radius))
+        {
+            Color top = Primary
+                ? (down ? Color.FromArgb(215, 120, 74, 196) : Color.FromArgb(hover ? 232 : 208, 134, 86, 212))
+                : (down ? Color.FromArgb(130, 96, 68, 148) : Color.FromArgb(hover ? 168 : 138, 106, 76, 164));
+            Color bottom = Primary
+                ? Color.FromArgb(196, 86, 42, 148)
+                : Color.FromArgb(112, 56, 36, 98);
+            using (LinearGradientBrush br = new LinearGradientBrush(r, top, bottom, LinearGradientMode.Vertical))
+                g.FillPath(br, path);
+
+            Rectangle hi = new Rectangle(r.X + 2, r.Y + 2, r.Width - 4, Math.Max(4, r.Height / 2 - 2));
+            if (hi.Width > 2 && hi.Height > 2)
+            {
+                using (GraphicsPath hp = Round(hi, Radius - 2))
+                using (LinearGradientBrush hl = new LinearGradientBrush(hi,
+                    Color.FromArgb(hover ? 120 : 86, 255, 255, 255), Color.FromArgb(0, 255, 255, 255),
+                    LinearGradientMode.Vertical))
+                    g.FillPath(hl, hp);
+            }
+
+            using (Pen pen = new Pen(Color.FromArgb(Primary ? 180 : 110, 255, 228, 255), 1f))
+                g.DrawPath(pen, path);
+        }
+        TextRenderer.DrawText(g, Text, Font, ClientRectangle, ForeColor,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+    }
+
+    private static GraphicsPath Round(Rectangle r, int radius)
+    {
+        GraphicsPath p = new GraphicsPath();
+        int d = Math.Max(2, radius * 2);
         p.AddArc(r.X, r.Y, d, d, 180, 90);
         p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
         p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
