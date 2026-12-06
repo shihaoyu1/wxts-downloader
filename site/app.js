@@ -923,6 +923,15 @@
     save.setAttribute("download", (entryName || "预览") + (kind === "audio" ? ".mp3" : ".mp4"));
     save.textContent = "保存预览文件";
     tools.appendChild(save);
+    // 单独下载压缩包里的这个原文件（不是转码后的预览）
+    var orig = document.createElement("button");
+    orig.type = "button";
+    orig.className = "pv-dl";
+    orig.textContent = "⬇ 下载原文件";
+    orig.addEventListener("click", function () {
+      pvDownloadEntry(zipName, { name: entryName }, orig);
+    });
+    tools.appendChild(orig);
     var dl = document.createElement("a");
     dl.className = "pv-dl";
     dl.href = "/download/" + encodeURIComponent(zipName);
@@ -1248,6 +1257,14 @@
       });
     });
     tools.appendChild(alt);
+    var origBtn = document.createElement("button");
+    origBtn.type = "button";
+    origBtn.className = "pv-dl";
+    origBtn.textContent = "⬇ 下载原文件";
+    origBtn.addEventListener("click", function () {
+      pvDownloadEntry(zipName, { name: entry.name }, origBtn);
+    });
+    tools.appendChild(origBtn);
     var dl2 = document.createElement("a");
     dl2.className = "pv-dl";
     dl2.href = "/download/" + encodeURIComponent(zipName);
@@ -1260,6 +1277,10 @@
   function renderPreview(zipName, entry, stage) {
     pvTeardownStream();
     pvRevokeBlobs();
+    // 让顶部「下载选中文件」跟着当前选中的条目走
+    pvCtx.zipName = zipName;
+    pvCtx.entry = entry;
+    if (pvCtx.btn) pvCtx.btn.hidden = false;
     var url = "/api/zip-file?name=" + encodeURIComponent(zipName) +
               "&entry=" + encodeURIComponent(entry.name);
     // 视频/音频/图片走「降质缓存」：服务端先转成小文件再发，隧道带宽才扛得住
@@ -1317,6 +1338,37 @@
     }
   }
 
+  // ---- 压缩包里单个文件的下载（列表里的 ⬇ / 顶部按钮 / 播放器底部按钮共用）----
+  var pvCtx = { zipName: "", entry: null, btn: null };
+
+  async function pvDownloadEntry(zipName, entry, btn) {
+    if (!zipName || !entry) return;
+    var label = btn ? btn.textContent : "";
+    if (btn) { btn.disabled = true; btn.textContent = "…"; }
+    try {
+      var r = await fetch("/api/zip-entry-link?name=" + encodeURIComponent(zipName) +
+                          "&entry=" + encodeURIComponent(entry.name), { cache: "no-store" });
+      if (r.status === 401) {
+        showGate("访问会话已过期，请重新输入访问密钥");
+        return;
+      }
+      var j = await r.json();
+      if (!j || !j.ok) throw new Error((j && j.error) || "生成下载链接失败");
+      var a = document.createElement("a");
+      a.href = j.url;
+      a.setAttribute("download", j.name || entry.name);
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () { if (a.parentNode) a.parentNode.removeChild(a); }, 0);
+      showToast("开始下载：" + (j.name || entry.name), "success");
+    } catch (err) {
+      showToast("下载失败：" + ((err && err.message) || "未知原因"), "error");
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = label; }
+    }
+  }
+
   async function openPreview(item) {
     closePreview();
     var overlay = document.createElement("div");
@@ -1324,6 +1376,7 @@
     overlay.innerHTML =
       '<div class="pv-panel">' +
         '<div class="pv-head"><strong>' + pvEscape(item.name) + "</strong>" +
+          '<button class="pv-dl-now" type="button" hidden>⬇ 下载选中文件</button>' +
           '<button class="pv-close" type="button" aria-label="关闭">✕</button></div>' +
         '<div class="pv-body">' +
           '<div class="pv-list"><p class="key-meta">读取中…</p></div>' +
@@ -1341,6 +1394,11 @@
 
     var listEl = overlay.querySelector(".pv-list");
     var stage = overlay.querySelector(".pv-stage");
+    var dlNow = overlay.querySelector(".pv-dl-now");
+    pvCtx = { zipName: item.name, entry: null, btn: dlNow };
+    dlNow.addEventListener("click", function () {
+      pvDownloadEntry(pvCtx.zipName, pvCtx.entry, dlNow);
+    });
 
     try {
       var r = await fetch("/api/zip-list?name=" + encodeURIComponent(item.name), { cache: "no-store" });
@@ -1358,6 +1416,8 @@
       }
       listEl.innerHTML = "";
       entries.forEach(function (e) {
+        var wrap = document.createElement("div");
+        wrap.className = "pv-item-wrap";
         var b = document.createElement("button");
         b.type = "button";
         b.className = "pv-item";
@@ -1371,7 +1431,19 @@
           b.classList.add("is-active");
           renderPreview(item.name, e, stage);
         });
-        listEl.appendChild(b);
+        var dbtn = document.createElement("button");
+        dbtn.type = "button";
+        dbtn.className = "pv-item-dl";
+        dbtn.title = "单独下载这个文件（不用整包）";
+        dbtn.setAttribute("aria-label", "下载 " + e.name);
+        dbtn.textContent = "⬇";
+        dbtn.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          pvDownloadEntry(item.name, e, dbtn);
+        });
+        wrap.appendChild(b);
+        wrap.appendChild(dbtn);
+        listEl.appendChild(wrap);
         if (!listEl.dataset.picked && e.kind !== "other") {
           listEl.dataset.picked = "1";
           b.classList.add("is-active");

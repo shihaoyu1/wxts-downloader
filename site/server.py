@@ -336,6 +336,28 @@ def check_dl_token(token, name):
     return secrets.compare_digest(want, sig)
 
 
+# 压缩包内单个文件的下载直链：把「包名 + 条目名」一起签进 token，
+# 这样链接既不能换包也不能换文件，过期时间同整包直链。
+def make_entry_token(zip_name, entry, ttl=DL_LINK_TTL):
+    exp = int(time.time()) + max(60, int(ttl))
+    msg = "e|%s|%s|%d" % (zip_name, entry, exp)
+    sig = hmac.new(dl_secret().encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    return "%d-%s" % (exp, sig)
+
+
+def check_entry_token(token, zip_name, entry):
+    try:
+        exp_s, sig = str(token).split("-", 1)
+        exp = int(exp_s)
+    except (ValueError, AttributeError):
+        return False
+    if exp < time.time():
+        return False
+    msg = "e|%s|%s|%d" % (zip_name, entry, exp)
+    want = hmac.new(dl_secret().encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    return secrets.compare_digest(want, sig)
+
+
 # --------------------------------------------------------------------------
 # 客户端版本信息（EXE / APK 自动更新用）
 #   版本号写在 state 里的 tools/version.json，大小与 sha256 每次现场算，
@@ -1307,7 +1329,7 @@ ADMIN_GUARD = FailGuard(max_fails=15, lock_seconds=3600)
 DELETE_GUARD = FailGuard(max_fails=15, lock_seconds=3600)
 
 ACCESS_PUBLIC_EXACT = {"/", "/index.html", "/favicon.ico", "/admin", "/admin.html", "/diag", "/access-login", "/api/zip-raw"}
-ACCESS_PUBLIC_PREFIX = ("/static/", "/api/access/", "/api/admin/", "/dl/")
+ACCESS_PUBLIC_PREFIX = ("/static/", "/api/access/", "/api/admin/", "/dl/", "/dz/")
 
 
 def device_id_of(handler):
@@ -1497,6 +1519,97 @@ class Handler(BaseHTTPRequestHandler):
             pass
         finally:
             fp.close()
+
+    def stream_zip_entry(self, zname, entry, attachment=False):
+        """把压缩包里的单个条目当文件发出去：支持 Range，可断点续传/多线程。
+
+        attachment=True 时带 Content-Disposition: attachment，
+        浏览器会当成下载（文件名用文件名* 传 UTF-8，兼容中文）。
+        """
+        zfull = safe_zip_path(zname)
+        if not zfull or not entry:
+            self.send_error(404)
+            return
+        try:
+            zf = zipfile.ZipFile(zfull)
+            info = zf.getinfo(entry)
+        except (KeyError, OSError, zipfile.BadZipFile):
+            self.send_error(404)
+            return
+
+        size = info.file_size
+        start, end, partial = 0, size - 1, False
+        rh = self.headers.get("Range", "")
+        if rh.startswith("bytes=") and "," not in rh:
+            spec = rh[6:].strip()
+            try:
+                if spec.startswith("-"):
+                    suffix = int(spec[1:])
+                    if suffix > 0:
+                        start = max(0, size - suffix)
+                        partial = True
+                elif "-" in spec:
+                    a, b = spec.split("-", 1)
+                    start = int(a)
+                    end = int(b) if b else size - 1
+                    end = min(end, size - 1)
+                    partial = True
+            except ValueError:
+                start, end, partial = 0, size - 1, False
+        length = max(0, end - start + 1)
+
+        kind = preview_kind(entry)
+        ctype = _PREVIEW_MIME.get(kind)
+        if not ctype:
+            ext = os.path.splitext(entry)[1].lower()
+            ctype = mimetypes.guess_type("x" + ext)[0] or "application/octet-stream"
+
+        self.send_response(206 if partial else 200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        if partial:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        if attachment:
+            fname = entry.rsplit("/", 1)[-1] or "download"
+            fname = fname.replace('"', "").replace("\r", "").replace("\n", "")
+            ext = os.path.splitext(fname)[1] or ""
+            ascii_fallback = "download%s" % re.sub(r"[^A-Za-z0-9._-]", "", ext)
+            self.send_header(
+                "Content-Disposition",
+                'attachment; filename="%s"; filename*=UTF-8\'\'%s'
+                % (ascii_fallback, quote(fname, safe="")),
+            )
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+
+        if self.command == "HEAD":
+            try:
+                zf.close()
+            except Exception:
+                pass
+            return
+
+        try:
+            src = zf.open(info)
+            if start > 0:
+                src.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = src.read(min(1048576, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+            src.close()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+            pass
+        finally:
+            try:
+                zf.close()
+            except Exception:
+                pass
 
     # ---------------------------- GET ----------------------------
     def do_GET(self):
@@ -1702,6 +1815,31 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                 "ok": True,
                 "url": "/dl/%s/%s" % (tok, quote(want)),
                 "name": want,
+                "expires_in": DL_LINK_TTL,
+            })
+            return
+        if path == "/api/zip-entry-link":
+            # 压缩包里单个文件的下载直链（30 分钟有效，可脱离 Cookie 用，支持 Range）
+            qse = parse_qs(parsed.query)
+            zname = (qse.get("name") or [""])[0]
+            entry = (qse.get("entry") or [""])[0]
+            zfull = safe_zip_path(zname)
+            if not zfull or not entry:
+                json_response(self, {"ok": False, "error": "参数不全"}, 400)
+                return
+            try:
+                with zipfile.ZipFile(zfull) as _zf:
+                    _info = _zf.getinfo(entry)
+            except (KeyError, OSError, zipfile.BadZipFile):
+                json_response(self, {"ok": False, "error": "压缩包里没有这个文件"}, 404)
+                return
+            tok = make_entry_token(zname, entry)
+            json_response(self, {
+                "ok": True,
+                "url": "/dz/%s?name=%s&entry=%s" % (
+                    tok, quote(zname, safe=""), quote(entry, safe="")),
+                "name": entry.rsplit("/", 1)[-1],
+                "size": _info.file_size,
                 "expires_in": DL_LINK_TTL,
             })
             return
@@ -1993,6 +2131,19 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                 json_response(self, {"ok": False, "error": "任务不存在或已过期"}, 404)
                 return
             json_response(self, {"ok": True, **status})
+            return
+        if path.startswith("/dz/"):
+            # 压缩包内单文件下载直链：token 里已经签了「包名 + 条目名 + 过期时间」，
+            # 所以不需要 Cookie，也不能被改成别的包/别的文件。
+            tok = path[len("/dz/"):]
+            qsd2 = parse_qs(parsed.query)
+            zname2 = (qsd2.get("name") or [""])[0]
+            entry2 = (qsd2.get("entry") or [""])[0]
+            if not zname2 or not entry2 or not check_entry_token(tok, zname2, entry2):
+                # 状态行只能是 latin-1，中文放这里会断连
+                self.send_error(403, "Link expired or invalid")
+                return
+            self.stream_zip_entry(zname2, entry2, attachment=True)
             return
         if path.startswith("/dl/"):
             # 带签名的下载直链：给多线程下载器用，不需要 Cookie

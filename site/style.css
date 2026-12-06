@@ -1837,6 +1837,26 @@ a.cap-refresh { display: flex; align-items: center; justify-content: center; tex
   background: rgba(40,28,58,.8); color: #cbb7e6; cursor: pointer; font-size: 14px;
 }
 .pv-close:hover { background: rgba(214,92,190,.3); color: #fff; }
+/* 压缩包内单文件下载 */
+.pv-dl-now {
+  margin-left: auto; padding: 6px 12px; flex: 0 0 auto;
+  border-radius: 999px; cursor: pointer; font-size: 12.5px; font-family: inherit;
+  color: #f0dcff; background: rgba(160,120,220,.16);
+  border: 1px solid rgba(160,120,220,.4);
+}
+.pv-dl-now:hover { background: rgba(214,92,190,.28); border-color: rgba(214,92,190,.6); }
+.pv-head .pv-dl-now + .pv-close { margin-left: 8px; }
+.pv-item-wrap { display: flex; align-items: center; gap: 4px; margin-bottom: 4px; }
+.pv-item-wrap .pv-item { width: auto; flex: 1 1 auto; min-width: 0; margin-bottom: 0; }
+.pv-item-dl {
+  flex: 0 0 auto; width: 30px; height: 32px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 9px; cursor: pointer; font-size: 13px; font-family: inherit;
+  color: #cbb7e6; background: rgba(160,120,220,.10);
+  border: 1px solid rgba(160,120,220,.26);
+}
+.pv-item-dl:hover { background: rgba(214,92,190,.28); color: #fff; border-color: rgba(214,92,190,.55); }
+.pv-item-dl:disabled { opacity: .55; cursor: default; }
 .pv-body { flex: 1; display: flex; min-height: 0; }
 .pv-list {
   width: 320px; flex: 0 0 auto; overflow: auto;
