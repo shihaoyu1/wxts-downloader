@@ -1,4 +1,4 @@
-﻿// 多线程分段下载器 · 图形版
+// 多线程分段下载器 · 图形版
 // 编译：csc /target:winexe /win32icon:app.ico /out:多线程下载器.exe MultiDownloaderGui.cs
 using System;
 using System.Collections.Generic;
@@ -27,9 +27,13 @@ internal static class Program
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         string preset = null;
-        for (int i = 0; i < args.Length - 1; i++)
-            if (args[i] == "-u" || args[i] == "--url") preset = args[i + 1];
-        Application.Run(new MainForm(preset));
+        bool autoStart = false;
+        for (int i = 0; i < args.Length; i++)
+        {
+            if ((args[i] == "-u" || args[i] == "--url") && i + 1 < args.Length) preset = args[i + 1];
+            if (args[i] == "--go") autoStart = true;
+        }
+        Application.Run(new MainForm(preset, autoStart));
     }
 }
 
@@ -78,7 +82,9 @@ public class MainForm : Form
     private int threadCount;
     private Thread reporter;
 
-    public MainForm(string preset)
+    public MainForm(string preset) : this(preset, false) { }
+
+    public MainForm(string preset, bool autoStart)
     {
         Text = "妄想天使 · 多线程下载器";
         BackColor = Bg;
@@ -90,7 +96,19 @@ public class MainForm : Form
         DoubleBuffered = true;
         Font = new Font("Microsoft YaHei UI", 9f);
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
-        Load += delegate { TryDarkTitleBar(); TryRoundCorners(); LoadSettings(); ApplyNetworkMode(); CheckUpdate(true); if (!string.IsNullOrWhiteSpace(urlBox.Text)) StartProbe(); };
+        Load += delegate
+        {
+            TryDarkTitleBar(); TryRoundCorners(); LoadSettings(); ApplyNetworkMode(); CheckUpdate(true);
+            if (!string.IsNullOrWhiteSpace(urlBox.Text)) StartProbe();
+            // --go：探测完自动开下（给脚本/截图用），平时不传就不会自动开始
+            if (autoStart)
+            {
+                System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+                t.Interval = 3000;
+                t.Tick += delegate { t.Stop(); try { OnStartClicked(); } catch { } };
+                t.Start();
+            }
+        };
         try
         {
             System.IO.Stream s = System.Reflection.Assembly.GetExecutingAssembly()
