@@ -59,7 +59,7 @@ import javax.net.ssl.X509TrustManager;
 
 /* JADX INFO: loaded from: classes.dex */
 public class MainActivity extends Activity {
-    public static final String AppVersion = "2.5";
+    public static final String AppVersion = "2.6";
     private static final int REQ_PICK_DIR = 1001;
     private static final int DEFAULT_THREADS = 16;
     /** 可选连接数：普通 / 极限 / 过载 */
@@ -194,26 +194,38 @@ public class MainActivity extends Activity {
                 this, android.R.layout.simple_spinner_item, THREAD_CHOICES) {
             @Override
             public View getView(int position, View convertView, android.view.ViewGroup parent) {
-                TextView tv = (TextView) super.getView(position, convertView, parent);
+                TextView tv = new TextView(MainActivity.this);
+                tv.setText(THREAD_CHOICES[position]);
                 tv.setTextColor(TXT);
                 tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                tv.setGravity(Gravity.CENTER_VERTICAL);
+                tv.setPadding(dp(10), 0, dp(6), 0);
                 return tv;
             }
 
             @Override
             public View getDropDownView(int position, View convertView, android.view.ViewGroup parent) {
-                TextView tv = (TextView) super.getDropDownView(position, convertView, parent);
-                tv.setTextColor(0xFF222222);
+                // 下拉项自己做：深色底 + 亮字 + 固定高度，避免系统默认样式在黑底上糊成一片
+                TextView tv = new TextView(MainActivity.this);
+                tv.setText(THREAD_CHOICES[position]);
+                tv.setTextColor(0xFFF3E6FF);
                 tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                tv.setGravity(Gravity.CENTER_VERTICAL);
+                tv.setPadding(dp(14), dp(10), dp(14), dp(10));
+                tv.setMinHeight(dp(46));
+                tv.setBackgroundColor(0xFF241636);
                 return tv;
             }
         };
-        threadAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         this.threadSpinner.setAdapter(threadAdapter);
-        this.threadSpinner.setBackground(glassBg(10));
-        LinearLayout.LayoutParams spinLp = new LinearLayout.LayoutParams(0, dp(38), 1.0f);
+        this.threadSpinner.setPopupBackgroundResource(android.R.color.transparent);
+        this.threadSpinner.setBackgroundColor(0x00000000);
+        LinearLayout spinnerBox = new LinearLayout(this);
+        spinnerBox.setBackground(glassBg(10));
+        LinearLayout.LayoutParams spinLp = new LinearLayout.LayoutParams(0, dp(40), 1.0f);
         spinLp.leftMargin = dp(10);
-        row1.addView(this.threadSpinner, spinLp);
+        spinnerBox.addView(this.threadSpinner, new LinearLayout.LayoutParams(-1, -1));
+        row1.addView(spinnerBox, spinLp);
         this.startBtn = new Button(this);
         this.startBtn.setText("开始下载");
         this.startBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
