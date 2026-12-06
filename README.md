@@ -1,3 +1,7 @@
+![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Android-7c4cc8?style=flat-square)
+![license](https://img.shields.io/badge/license-MIT-d65cbe?style=flat-square)
+![release](https://img.shields.io/github/v/release/shihaoyu1/wxts-downloader?style=flat-square&color=d65cbe)
+![stars](https://img.shields.io/github/stars/shihaoyu1/wxts-downloader?style=flat-square&color=7c4cc8)
 # 妄想天使 · 多线程下载器 + 公网文件站
 
 > 个人爱好者作品，与《绝区零》官方无关。详见文末**免责声明**。
@@ -92,6 +96,10 @@ python site/server.py --port 8000
 - 单源且对方按 IP 整体限速时，任何客户端都无法突破 —— 这是物理上限，加线程只会更快被拉黑
 - Windows 版依赖 .NET Framework 4.x；安卓版最低 API 24
 - 多源要求各镜像**文件大小完全一致**，否则自动忽略
+
+---
+
+如果这个小工具帮你把文件下快了，**点个 ⭐ Star** 就是最好的鼓励，也能让更多人看到它。
 
 ## 免责声明
 
