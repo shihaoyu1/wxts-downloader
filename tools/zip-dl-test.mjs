@@ -56,6 +56,20 @@ await send("Page.enable"); await send("Runtime.enable"); await send("Network.ena
 try { await send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: dlDir, eventsEnabled: true }); }
 catch { await send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: dlDir }); }
 
+try { await send("Browser.grantPermissions", { origin: BASE, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] }); } catch (e) { console.log("授权剪贴板失败:", e.message); }
+const netReqs = [];
+const dialogs = [];
+ws.onmessage = (function (prev) {
+  return function (ev) {
+    const m = JSON.parse(ev.data);
+    if (m.method === "Network.requestWillBeSent") netReqs.push(m.params.request.url);
+    if (m.method === "Page.javascriptDialogOpening") {
+      dialogs.push({ type: m.params.type, message: m.params.message });
+      try { send("Page.handleJavaScriptDialog", { accept: false }); } catch (e) {}
+    }
+    return prev(ev);
+  };
+})(ws.onmessage);
 await send("Network.setCookie", { name: "nb_access", value: TOKEN, url: BASE + "/" });
 
 console.log("下载目录:", dlDir);
@@ -166,6 +180,30 @@ if (NEEDLE2) {
   console.log("下载结果2:", JSON.stringify(got2), "文件数", fs.readdirSync(dlDir).length, "(之前", before, ")");
 }
 
+// ---- 场景3：列表里的 ⛓ 复制多线程直链 ----
+// headless 里剪贴板写不进去，这里把 navigator.clipboard.writeText 换成立即成功的桩，
+// 验证的是「点按钮 → 生成签名直链 → 调复制 → 弹提示」这条链路。
+await evaluate(`(function(){ window.__copied = null; try { Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: function(t){ window.__copied = t; return Promise.resolve(); } } }); } catch(e) {} return 'stub ok'; })()`);
+const copied = await evaluate(`(function(){
+  var wraps = document.querySelectorAll('.pv-item-wrap');
+  for (var i=0;i<wraps.length;i++){
+    var nm = wraps[i].querySelector('.pv-name');
+    if (nm && nm.textContent.indexOf(${JSON.stringify(NEEDLE)}) >= 0) {
+      var btns = wraps[i].querySelectorAll('.pv-item-dl');
+      if (btns.length < 2) return 'only ' + btns.length + ' buttons';
+      btns[1].click();
+      return 'clicked link btn';
+    }
+  }
+  return 'not found';
+})()`);
+console.log("点 ⛓:", copied);
+await sleep(2500);
+console.log("提示:", await evaluate(`(function(){ var t=document.querySelectorAll('.toast'); var a=[]; for(var i=0;i<t.length;i++) a.push((t[i].textContent||'').trim()); return a.join(' | '); })()`));
+const linkReq = netReqs.filter(function(u){ return u.indexOf('/api/zip-entry-link') !== -1; });
+console.log("生成直链请求:", linkReq.length ? linkReq[linkReq.length - 1].slice(-100) : "（没有）");
+console.log("剪贴板内容:", String(await evaluate("window.__copied || '(空)'")).slice(0, 120));
+console.log("弹窗:", JSON.stringify(dialogs));
 ws.close();
 try { chrome.kill(); } catch {}
 console.log("目录:", dlDir);
