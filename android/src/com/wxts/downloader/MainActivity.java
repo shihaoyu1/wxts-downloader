@@ -59,7 +59,7 @@ import javax.net.ssl.X509TrustManager;
 
 /* JADX INFO: loaded from: classes.dex */
 public class MainActivity extends Activity {
-    public static final String AppVersion = "2.7";
+    public static final String AppVersion = "2.8";
     private static final int REQ_PICK_DIR = 1001;
     private static final int DEFAULT_THREADS = 16;
     /** 可选连接数：普通 / 极限 / 过载 */
@@ -427,6 +427,8 @@ private static final String DISCLAIMER =
     private final Handler probeHandler = new Handler(Looper.getMainLooper());
     private Runnable probeRunnable;
     private int probeSeq = 0;
+    /* 探测时从 Content-Disposition 拿到的文件名（压缩包内单文件直链的 URL 里没有文件名） */
+    private String probedFileName = null;
 
     /** 输入停 800ms 自动检测：能不能下、多大、支不支持分段、单连接多快、建议几条线程 */
     private void scheduleProbe() {
@@ -465,6 +467,7 @@ private static final String DISCLAIMER =
                     c.setRequestProperty("Range", "bytes=0-524287");
                     c.setRequestProperty("Accept-Encoding", "identity");
                     int code = c.getResponseCode();
+                    probedFileName = nameFromDisposition(c.getHeaderField("Content-Disposition"));
                     ranges = code == 206;
                     if (ranges) {
                         String cr = c.getHeaderField("Content-Range");
@@ -939,7 +942,7 @@ private static final String DISCLAIMER =
             log("多源模式：" + this.sources.length + " 个源同时下，按块轮换；某个源失败会自动绕开");
         }
         log("文件大小：" + human(jProbeSize));
-        String strGuessName = guessName(str);
+        String strGuessName = (probedFileName != null && probedFileName.length() > 0) ? probedFileName : guessName(str);
         File externalFilesDir = getExternalFilesDir(null);
         if (externalFilesDir == null) {
             externalFilesDir = getFilesDir();
@@ -1189,6 +1192,53 @@ private static final String DISCLAIMER =
         } catch (Exception e) {
             return "download.bin";
         }
+    }
+
+    /* 从 Content-Disposition 取文件名：优先 filename*=UTF-8''…（中文名走这个），退回 filename="…" */
+    private static String nameFromDisposition(String cd) {
+        if (cd == null || cd.length() == 0) {
+            return null;
+        }
+        try {
+            int i = cd.toLowerCase().indexOf("filename*=");
+            if (i >= 0) {
+                int end = cd.indexOf(';', i);
+                String v = end >= 0 ? cd.substring(i, end) : cd.substring(i);
+                int q = v.indexOf("''");
+                if (q >= 0) {
+                    v = v.substring(q + 2);
+                } else {
+                    v = v.substring(v.indexOf('=') + 1);
+                }
+                v = URLDecoder.decode(v.trim().replace("\"", "").replace("'", ""), "UTF-8");
+                if (v.length() > 0) {
+                    return safeName(v);
+                }
+            }
+            i = cd.toLowerCase().indexOf("filename=");
+            if (i >= 0) {
+                int end = cd.indexOf(';', i);
+                String v = end >= 0 ? cd.substring(i, end) : cd.substring(i);
+                v = v.substring(v.indexOf('=') + 1).trim().replace("\"", "");
+                if (v.length() > 0) {
+                    return safeName(v);
+                }
+            }
+        } catch (Exception e) {
+            return null;
+        }
+        return null;
+    }
+
+    private static String safeName(String name) {
+        String s = name.replaceAll("[\\\\/:*?\"<>|\\r\\n]", "_").trim();
+        while (s.startsWith(".")) {
+            s = s.substring(1);
+        }
+        if (s.length() == 0) {
+            return "download.bin";
+        }
+        return s.length() > 150 ? s.substring(0, 150) : s;
     }
 
     private String publishToDownloads(File file, String str) throws Exception {

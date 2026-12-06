@@ -932,6 +932,15 @@
       pvDownloadEntry(zipName, { name: entryName }, orig);
     });
     tools.appendChild(orig);
+    var linkBtn = document.createElement("button");
+    linkBtn.type = "button";
+    linkBtn.className = "pv-dl";
+    linkBtn.title = "复制这个文件的多线程直链，粘进「多线程下载器」";
+    linkBtn.textContent = "⛓ 多线程直链";
+    linkBtn.addEventListener("click", function () {
+      pvCopyEntryLink(zipName, { name: entryName }, linkBtn);
+    });
+    tools.appendChild(linkBtn);
     var dl = document.createElement("a");
     dl.className = "pv-dl";
     dl.href = "/download/" + encodeURIComponent(zipName);
@@ -1265,6 +1274,15 @@
       pvDownloadEntry(zipName, { name: entry.name }, origBtn);
     });
     tools.appendChild(origBtn);
+    var linkBtn2 = document.createElement("button");
+    linkBtn2.type = "button";
+    linkBtn2.className = "pv-dl";
+    linkBtn2.title = "复制这个文件的多线程直链，粘进「多线程下载器」";
+    linkBtn2.textContent = "⛓ 多线程直链";
+    linkBtn2.addEventListener("click", function () {
+      pvCopyEntryLink(zipName, { name: entry.name }, linkBtn2);
+    });
+    tools.appendChild(linkBtn2);
     var dl2 = document.createElement("a");
     dl2.className = "pv-dl";
     dl2.href = "/download/" + encodeURIComponent(zipName);
@@ -1361,9 +1379,37 @@
       document.body.appendChild(a);
       a.click();
       setTimeout(function () { if (a.parentNode) a.parentNode.removeChild(a); }, 0);
-      showToast("开始下载：" + (j.name || entry.name), "success");
+      showToast("开始下载：" + (j.name || entry.name), "ok");
     } catch (err) {
-      showToast("下载失败：" + ((err && err.message) || "未知原因"), "error");
+      showToast("下载失败：" + ((err && err.message) || "未知原因"), "err");
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = label; }
+    }
+  }
+
+  // 复制压缩包内某个文件的多线程直链（签名 URL，支持 Range，直接粘进下载器）
+  async function pvCopyEntryLink(zipName, entry, btn) {
+    if (!zipName || !entry) return;
+    var label = btn ? btn.textContent : "";
+    if (btn) { btn.disabled = true; btn.textContent = "…"; }
+    try {
+      var r = await fetch("/api/zip-entry-link?name=" + encodeURIComponent(zipName) +
+                          "&entry=" + encodeURIComponent(entry.name), { cache: "no-store" });
+      if (r.status === 401) {
+        showGate("访问会话已过期，请重新输入访问密钥");
+        return;
+      }
+      var j = await r.json();
+      if (!j || !j.ok) throw new Error((j && j.error) || "生成链接失败");
+      var abs = location.origin + j.url;
+      var copied = await copyText(abs);
+      if (copied) {
+        showToast("已复制这个文件的直链 → 粘进「多线程下载器」即可（30 分钟内有效）", "ok", 5200);
+      } else {
+        window.prompt("复制下面这条链接，粘进「多线程下载器」：", abs);
+      }
+    } catch (err) {
+      showToast("生成直链失败：" + ((err && err.message) || "未知原因"), "err", 4000);
     } finally {
       if (btn) { btn.disabled = false; btn.textContent = label; }
     }
@@ -1441,8 +1487,19 @@
           ev.stopPropagation();
           pvDownloadEntry(item.name, e, dbtn);
         });
+        var lbtn = document.createElement("button");
+        lbtn.type = "button";
+        lbtn.className = "pv-item-dl";
+        lbtn.title = "复制这个文件的多线程直链（粘进「多线程下载器」，30 分钟有效）";
+        lbtn.setAttribute("aria-label", "复制多线程直链 " + e.name);
+        lbtn.textContent = "⛓";
+        lbtn.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          pvCopyEntryLink(item.name, e, lbtn);
+        });
         wrap.appendChild(b);
         wrap.appendChild(dbtn);
+        wrap.appendChild(lbtn);
         listEl.appendChild(wrap);
         if (!listEl.dataset.picked && e.kind !== "other") {
           listEl.dataset.picked = "1";

@@ -1,4 +1,4 @@
-// 多线程分段下载器 · 图形版
+﻿// 多线程分段下载器 · 图形版
 // 编译：csc /target:winexe /win32icon:app.ico /out:多线程下载器.exe MultiDownloaderGui.cs
 using System;
 using System.Collections.Generic;
@@ -16,6 +16,14 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        // 自检模式：下载器.exe --probe <链接>，把探测结果写进 %TEMP%\wxts-probe.txt 后退出。
+        // 用来在没有界面点的环境里验证「文件名是否从 Content-Disposition 取」。
+        for (int i = 0; i < args.Length - 1; i++)
+            if (args[i] == "--probe")
+            {
+                MainForm.RunSelfTest(args[i + 1]);
+                return;
+            }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         string preset = null;
@@ -54,7 +62,7 @@ public class MainForm : Form
     private readonly List<HttpWebRequest> activeRequests = new List<HttpWebRequest>();
     private Image banner;
     private const int BannerH = 138;
-    public const string AppVersion = "2.7";
+    public const string AppVersion = "2.8";
     private TextBox saveDirBox;
     private GlassButton browseBtn;
     private GlassButton updateBtn;
@@ -746,7 +754,7 @@ public class MainForm : Form
                 : threadCount >= 96 ? "（极限模式：连接很多，对方可能限速）" : ""));
             if (threadCount > 64) Log("提示：并发上限已抬到 " + Math.Max(64, threadCount + 16) + " 条，多线程才真的是多线程");
 
-            string name = SuggestName(url);
+            string name = !string.IsNullOrEmpty(probeFileName) ? probeFileName : SuggestName(url);
             string dir = (saveDirBox != null ? saveDirBox.Text.Trim() : "");
             if (dir.Length == 0) dir = DefaultSaveDir();
             try { if (!Directory.Exists(dir)) Directory.CreateDirectory(dir); } catch { }
@@ -868,6 +876,32 @@ public class MainForm : Form
         public bool Ranges;
         public double BytesPerSec;
         public string Error;
+        public string FileName;
+    }
+
+    /// 无界面自检：探测一个链接，把大小/是否支持分段/取到的文件名写进 %TEMP%\wxts-probe.txt
+    public static void RunSelfTest(string url)
+    {
+        string outPath = Path.Combine(Path.GetTempPath(), "wxts-probe.txt");
+        try
+        {
+            ProbeInfo pi = ProbeDetailed(url);
+            string name = !string.IsNullOrEmpty(pi.FileName) ? pi.FileName : SuggestName(url);
+            string line =
+                "url=" + url + "\r\n" +
+                "size=" + pi.Size + "\r\n" +
+                "ranges=" + pi.Ranges + "\r\n" +
+                "bps=" + (long)pi.BytesPerSec + "\r\n" +
+                "name=" + name + "\r\n" +
+                "nameFromHeader=" + (pi.FileName == null ? "(none)" : pi.FileName) + "\r\n" +
+                "error=" + (pi.Error == null ? "(none)" : pi.Error);
+            File.WriteAllText(outPath, line, Encoding.UTF8);
+            Console.WriteLine(line);
+        }
+        catch (Exception ex)
+        {
+            File.WriteAllText(outPath, "error=" + ex.Message, Encoding.UTF8);
+        }
     }
 
     private static long ParseTotal(string contentRange)
@@ -895,6 +929,7 @@ public class MainForm : Form
             using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
             using (Stream s = resp.GetResponseStream())
             {
+                pi.FileName = NameFromDisposition(resp.Headers["Content-Disposition"]);
                 pi.Ranges = resp.StatusCode == HttpStatusCode.PartialContent;
                 pi.Size = pi.Ranges ? ParseTotal(resp.Headers["Content-Range"]) : resp.ContentLength;
                 byte[] buf = new byte[65536];
@@ -1119,13 +1154,19 @@ public class MainForm : Form
         return req;
     }
 
+    private static string probeFileName = null;
+
     private static long Probe(string url)
     {
+        probeFileName = null;
         HttpWebRequest req = MakeRequest(url, 0, 0);
         try
         {
             using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
             {
+                // 压缩包内单文件的直链形如 /dz/<token>?name=...&entry=...，
+                // URL 里没有文件名，只能从 Content-Disposition 拿（服务端已经带了 filename*）。
+                probeFileName = NameFromDisposition(resp.Headers["Content-Disposition"]);
                 if (resp.StatusCode == HttpStatusCode.PartialContent)
                 {
                     string cr = resp.Headers["Content-Range"];
@@ -1245,6 +1286,47 @@ public class MainForm : Form
         }
         catch { }
         return "download.bin";
+    }
+
+    /// 从 Content-Disposition 里取文件名，优先 RFC 5987 的 filename*=UTF-8''（中文名走这个）
+    private static string NameFromDisposition(string cd)
+    {
+        if (string.IsNullOrEmpty(cd)) return null;
+        try
+        {
+            int i = cd.IndexOf("filename*=", StringComparison.OrdinalIgnoreCase);
+            if (i >= 0)
+            {
+                int end = cd.IndexOf(';', i);
+                string v = end >= 0 ? cd.Substring(i, end - i) : cd.Substring(i);
+                int q = v.IndexOf("''", StringComparison.Ordinal);
+                if (q >= 0) v = v.Substring(q + 2);
+                else v = v.Substring(v.IndexOf('=') + 1);
+                v = Uri.UnescapeDataString(v.Trim().Trim('"', ' ', '\''));
+                if (!string.IsNullOrEmpty(v)) return SafeFileName(v);
+            }
+            i = cd.IndexOf("filename=", StringComparison.OrdinalIgnoreCase);
+            if (i >= 0)
+            {
+                int end = cd.IndexOf(';', i);
+                string v = end >= 0 ? cd.Substring(i, end - i) : cd.Substring(i);
+                v = v.Substring(v.IndexOf('=') + 1).Trim().Trim('"');
+                if (!string.IsNullOrEmpty(v)) return SafeFileName(v);
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    /// 去掉路径分隔符和非法字符，避免把文件写到别的目录
+    private static string SafeFileName(string name)
+    {
+        if (string.IsNullOrEmpty(name)) return name;
+        foreach (char ch in Path.GetInvalidFileNameChars()) name = name.Replace(ch, '_');
+        name = name.Replace('/', '_').Replace('\\', '_').Trim().Trim('.');
+        if (name.Length == 0) return "download.bin";
+        if (name.Length > 150) name = name.Substring(0, 150);
+        return name;
     }
 }
 
