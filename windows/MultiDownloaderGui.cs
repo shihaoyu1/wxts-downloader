@@ -50,9 +50,11 @@ public class MainForm : Form
     private ProgressPanel progress;
 
     private volatile bool running, canceling;
+    /// 正在跑的请求：点「停止」时直接 Abort，才能立刻中断卡住的 Read
+    private readonly List<HttpWebRequest> activeRequests = new List<HttpWebRequest>();
     private Image banner;
     private const int BannerH = 138;
-    public const string AppVersion = "2.3";
+    public const string AppVersion = "2.4";
     private TextBox saveDirBox;
     private Button browseBtn;
     private Button updateBtn;
@@ -596,7 +598,23 @@ public class MainForm : Form
 
     private void OnStartClicked()
     {
-        if (running) { canceling = true; return; }
+        if (running)
+        {
+            // 停止：先断掉所有在途请求，卡在 Read 上的线程才会立刻醒过来
+            canceling = true;
+            startBtn.Enabled = false;
+            startBtn.Text = "停止中…";
+            SetStatus("正在停止…", Color.Orange);
+            lock (activeRequests)
+            {
+                foreach (HttpWebRequest r in activeRequests)
+                {
+                    try { r.Abort(); } catch { }
+                }
+                activeRequests.Clear();
+            }
+            return;
+        }
         string url = (urlBox.Text ?? "").Trim().Trim('"');
         if (url.Length == 0) { MessageBox.Show("先粘贴下载链接"); return; }
         string org = DeriveOrigin(url);
@@ -739,7 +757,7 @@ public class MainForm : Form
             foreach (Thread th in list) th.Join();
 
             running = false;
-            if (canceling) { SetStatus("已停止（文件不完整）", Color.Orange); Log("[!] 已取消"); return; }
+            if (canceling) { SetStatus("已停止（文件不完整）", Color.Orange); SetSpeed(""); Log("[!] 已取消"); return; }
             if (err != null) throw new Exception(err);
 
             double secs = Math.Max(0.1, (DateTime.Now - startedAt).TotalSeconds);
@@ -771,7 +789,9 @@ public class MainForm : Form
             try { BeginInvoke(new Action(delegate
             {
                 startBtn.Text = "开始下载";
+                startBtn.Enabled = true;
                 running = false;
+                lock (activeRequests) activeRequests.Clear();
             })); } catch { }
         }
     }
@@ -1089,9 +1109,11 @@ public class MainForm : Form
         {
             SourceState src = PickSource();
             string u = src != null ? src.Url : urlBox.Text.Trim();
+            HttpWebRequest req = null;
             try
             {
-                HttpWebRequest req = MakeRequest(u, pos, end);
+                req = MakeRequest(u, pos, end);
+                lock (activeRequests) activeRequests.Add(req);
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 using (Stream s = resp.GetResponseStream())
                 using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Write,
@@ -1111,14 +1133,24 @@ public class MainForm : Form
             }
             catch (Exception ex)
             {
+                if (canceling) return;          // 用户点了停止：Abort 会抛异常，直接退出
                 if (src != null && Interlocked.Increment(ref src.Fails) == 3)
                     Log("[!] 源不稳定，暂时绕开：" + Shorten(src.Url, 60));
                 if (IsSslError(ex)) EnableCompatibleTls(true);
                 if (++attempt > 8) throw;
                 Thread.Sleep(250 * Math.Min(attempt, 4));
             }
+            finally
+            {
+                if (req != null)
+                {
+                    lock (activeRequests) activeRequests.Remove(req);
+                }
+            }
         }
     }
+
+    private static int k_limit(byte[] buf) { return buf.Length; }
 
     // ---------------- 多源（借鉴 PCL 的「多下载源自动切换」思路） ----------------
     private class SourceState { public string Url; public int Fails; }
