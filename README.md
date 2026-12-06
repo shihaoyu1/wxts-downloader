@@ -10,7 +10,7 @@
 
 - **Windows 下载器**（C# / WinForms，单文件编译，免安装）
 - **Android 下载器**（Java，无第三方依赖，手工 aapt2/d8 打包）
-- **公网文件站**（Python 单文件服务端 + 原生前端，带访问密钥、图形验证码、设备封禁）
+- **公网文件站**（Python 单文件服务端 + 原生前端，带访问密钥、图形验证码、设备封禁，以及网页内预览：视频边转边播 + 时长总览拖动定位）
 
 下载器不是「线程数越多越快」的玩具，它做了三件真正影响速度的事：
 
@@ -35,6 +35,28 @@
 ![Windows 版](docs/windows.png)
 
 贴链接就自动探测（大小 / 是否支持分段 / 单连接速度 / 建议线程数），下完会显示分块数和平均速度。
+
+## 网页预览
+
+文件站里点「预览」就能直接看压缩包里的东西，不用先下载：
+
+- 视频 / 音频 / 图片 / 文本 / PDF 直接在网页里打开
+- 几 MB 的小文件先整份载入浏览器再播（隧道只有一两百 KB/s 时，一边下一边播必定卡在第一帧）
+- 大视频走**边转边播**：服务端用 ffmpeg 从 ZIP 里顺序读原片，实时转成 480p 的 fragmented MP4，chunked 直接推给浏览器，**全程不写磁盘**（内存只有编码缓冲）
+- **时长总览**：进度条上拖到任意秒数，就从那一段重新起转、继续往后放；浅色那截是已缓冲范围；暂停状态下拖动会保持暂停
+
+拖动为什么能做到「指哪打哪」：服务端 `/api/zip-stream?t=秒` 在**输入侧**做 `-ss` seek（内部通过 `/api/zip-raw` 的 `Range` 跳读到目标位置），不是先转完再切。实测拖动后的帧与「从头解码到同一秒」的真值帧 **SSIM = 1.000000**，也就是像素级一致；每次拖动到出画面约 1~2 秒。
+
+代价说清楚：因为不落盘、也没有整片缓存，**往回拖需要重新转那一段**（不能秒回已经放过的内容）。真要做「整片可随意拖」就得后台整片转码，一个 2.4 GB 的片转出来 70~120 MB，还要等第一次转完 —— 这里选了不占磁盘的流式方案。
+
+这套拖动逻辑有回归脚本，用真 Chrome（headless + CDP）跑，不是看截图猜的：
+
+```bash
+node tools/pv_seek_test.mjs <访问令牌> <压缩包名> <视频条目名> 0.55
+# 也可以对准线上隧道：PV_BASE=https://你的域名:端口 node tools/pv_seek_test.mjs ...
+```
+
+它会依次检查：进度条拿到总时长 → 拖到 55% → 起播并持续往后走 → 暂停后拖动仍然暂停 → 点播放能接着放。
 ## 实测
 
 测试环境：自带限速服务器（`tools/bench_server.py`），单个镜像整体限速 1.5 MB/s，每个连接速度在 80~360 KB/s 之间随机抖动，文件 64 MB。
@@ -61,7 +83,7 @@ csc /target:exe /out:bench2.exe tools/bench2.cs && bench2.exe 16 http://127.0.0.
 windows/   MultiDownloaderGui.cs   单文件 WinForms 源码（csc 直接编译）
 android/   src/ res/ AndroidManifest.xml build-apk.ps1
 site/      server.py  +  静态前端（index.html / app.js / style.css / admin.html）
-tools/     bench_server.py（限速测试服务器）、bench*.cs、make_icon.py（图标生成）
+tools/     bench_server.py（限速测试服务器）、bench*.cs、make_icon.py（图标生成）、pv_seek_test.mjs（网页预览的拖动定位回归）
 ```
 
 ## 构建

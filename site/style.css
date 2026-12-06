@@ -1897,6 +1897,86 @@ a.cap-refresh { display: flex; align-items: center; justify-content: center; tex
 }
 .pv-dl:hover { background: rgba(214,92,190,.24); border-color: rgba(214,92,190,.6); }
 
+/* 大视频：边转边播 + 时长总览 */
+.pv-stream {
+  /* 视频区在纵向里可以被压缩，进度条永远露出来 */
+  display: flex; flex-direction: column; align-items: stretch;
+  gap: 10px; width: 100%; max-height: 100%; min-height: 0; flex: 0 1 auto;
+}
+.pv-stream-video {
+  position: relative; flex: 1 1 auto; min-height: 0;
+  display: flex; align-items: center; justify-content: center;
+  background: #000; border-radius: 12px; overflow: hidden;
+  border: 1px solid rgba(160,120,220,.22);
+}
+.pv-stream-video video {
+  display: block; width: 100%; max-height: calc(min(720px, 90vh) - 210px);
+  border-radius: 10px; background: #000; outline: none; cursor: pointer;
+}
+.pv-stream-note {
+  position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%);
+  padding: 7px 14px; border-radius: 999px; max-width: 90%;
+  background: rgba(12,8,20,.72); border: 1px solid rgba(160,120,220,.28);
+  backdrop-filter: blur(6px); font-size: 12.5px; line-height: 1.5;
+}
+.pv-ctl {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 10px; border-radius: 14px;
+  background: rgba(38,24,58,.55);
+  border: 1px solid rgba(160,120,220,.22);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 8px 24px -18px rgba(0,0,0,.9);
+}
+.pv-btn {
+  width: 34px; height: 34px; flex: 0 0 auto;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 10px; cursor: pointer; font-size: 13px; font-family: inherit;
+  color: #f0dcff; background: rgba(160,120,220,.14);
+  border: 1px solid rgba(160,120,220,.3);
+  transition: background .15s ease, border-color .15s ease;
+}
+.pv-btn:hover { background: rgba(214,92,190,.28); border-color: rgba(214,92,190,.55); }
+.pv-ctl-time {
+  flex: 0 0 auto; min-width: 104px; text-align: center;
+  color: #cbb7e6; font-size: 12.5px; font-variant-numeric: tabular-nums;
+}
+.pv-tl {
+  position: relative; flex: 1 1 auto; height: 30px;
+  display: flex; align-items: center; cursor: pointer; touch-action: none;
+}
+.pv-tl.is-dim { opacity: .45; pointer-events: none; }
+.pv-tl-track {
+  position: absolute; left: 0; right: 0; height: 6px; border-radius: 999px;
+  background: rgba(160,120,220,.18); overflow: hidden;
+}
+.pv-tl-load {
+  position: absolute; left: 0; top: 0; height: 100%; width: 0;
+  background: rgba(160,120,220,.42);
+  transition: width .25s linear;
+}
+.pv-tl-fill {
+  position: absolute; left: 0; top: 0; height: 100%; width: 0;
+  background: linear-gradient(90deg, #7c4cc8, #d65cbe);
+}
+.pv-tl-knob {
+  position: absolute; top: 50%; width: 12px; height: 12px; margin-left: -6px;
+  transform: translateY(-50%); border-radius: 50%;
+  background: #f6d9ff; box-shadow: 0 0 0 3px rgba(214,92,190,.28);
+  pointer-events: none;
+}
+.pv-tl-tip {
+  position: absolute; bottom: 30px; transform: translateX(-50%);
+  padding: 4px 9px; border-radius: 8px; white-space: nowrap;
+  font-size: 11.5px; color: #f6d9ff; pointer-events: none;
+  background: rgba(20,13,30,.92); border: 1px solid rgba(214,92,190,.45);
+}
+.pv-stream-hint { color: #8f7aa8; font-size: 11.5px; text-align: center; line-height: 1.6; }
+
+@media (max-width: 760px) {
+  .pv-ctl-time { min-width: 88px; font-size: 11.5px; }
+  .pv-stream-video video { max-height: 42vh; }
+}
+
 @media (max-width: 760px) {
   .pv-panel { height: 94vh; }
   .pv-body { flex-direction: column; }

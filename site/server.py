@@ -607,6 +607,141 @@ def build_preview(zip_name, entry, kind):
             ev.set()
 
 
+
+# --------------------------------------------------------------------------
+# 整片预览：大视频先给前 60 秒，同时后台把**全片**转成 480p 小文件
+#   隧道只有一两百 KB/s，480p/crf34 大约 40~60 KB/s，转完就能边下边看、随意拖
+#   进度条用「已喂进去多少字节」估算（顺序读 zip，足够线性）
+# --------------------------------------------------------------------------
+FULL_CACHE_DIR = os.path.join(PREVIEW_CACHE_DIR, "full")
+FULL_ENCODER_VERSION = 1
+_FULL_JOBS = {}
+_FULL_LOCK = threading.Lock()
+
+
+def _full_key(zip_name, entry):
+    full = safe_zip_path(zip_name)
+    if not full:
+        return None
+    st = os.stat(full)
+    raw = "full|%s|%s|%d|%d|v%d" % (zip_name, entry, st.st_size, int(st.st_mtime),
+                                    FULL_ENCODER_VERSION)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
+
+
+def full_preview_path(zip_name, entry):
+    key = _full_key(zip_name, entry)
+    if not key:
+        return None
+    os.makedirs(FULL_CACHE_DIR, exist_ok=True)
+    return os.path.join(FULL_CACHE_DIR, key + ".mp4")
+
+
+def full_status(zip_name, entry):
+    out = full_preview_path(zip_name, entry)
+    if not out:
+        return {"state": "error", "percent": 0, "error": "压缩包不存在"}
+    if os.path.isfile(out) and os.path.getsize(out) > 0:
+        return {"state": "ready", "percent": 100, "size": os.path.getsize(out)}
+    with _FULL_LOCK:
+        job = _FULL_JOBS.get(out)
+    if job:
+        return {"state": job["state"], "percent": job["percent"], "error": job.get("error", "")}
+    return {"state": "idle", "percent": 0}
+
+
+def start_full_preview(zip_name, entry):
+    out = full_preview_path(zip_name, entry)
+    if not out:
+        return {"state": "error", "percent": 0, "error": "压缩包不存在"}
+    if os.path.isfile(out):
+        return {"state": "ready", "percent": 100, "size": os.path.getsize(out)}
+    with _FULL_LOCK:
+        job = _FULL_JOBS.get(out)
+        if job and job.get("state") == "building":
+            return {"state": "building", "percent": job.get("percent", 0)}
+        job = {"state": "building", "percent": 0, "error": ""}
+        _FULL_JOBS[out] = job
+    threading.Thread(target=_run_full_preview, args=(zip_name, entry, out, job),
+                     daemon=True).start()
+    return {"state": "building", "percent": 0}
+
+
+def _run_full_preview(zip_name, entry, out, job):
+    tmp = out + ".part"
+    ff = _ffmpeg_path()
+    full = safe_zip_path(zip_name)
+    try:
+        with zipfile.ZipFile(full) as zf:
+            info = zf.getinfo(entry)
+            total = max(1, info.file_size)
+            cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+                   "-vf", "scale=-2:480,fps=24",
+                   "-pix_fmt", "yuv420p",
+                   "-profile:v", "main", "-level", "4.0",
+                   "-c:v", "libx264", "-preset", "veryfast", "-crf", "34",
+                   "-c:a", "aac", "-b:a", "48k", "-ac", "1",
+                   "-movflags", "+faststart", tmp]
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            fed = 0
+            try:
+                with zf.open(info) as src:
+                    while True:
+                        chunk = src.read(1 << 20)
+                        if not chunk:
+                            break
+                        proc.stdin.write(chunk)
+                        fed += len(chunk)
+                        job["percent"] = min(99, int(fed * 100 / total))
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+            err = proc.communicate()[1]
+        if proc.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+            msg = (err or b"").decode("utf-8", "replace")[:200]
+            raise ValueError("整片转码失败：" + (msg or "ffmpeg 返回错误"))
+        os.replace(tmp, out)
+        job["state"] = "ready"
+        job["percent"] = 100
+    except Exception as exc:
+        job["state"] = "error"
+        job["error"] = str(exc)
+        try:
+            if os.path.isfile(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+
+
+_DURATION_CACHE = {}
+
+
+def probe_video_duration(zip_name, entry, port):
+    """整片时长（秒）：用 ffprobe 读本机 /api/zip-raw，结果按缓存 key 记住。"""
+    key = _full_key(zip_name, entry) or ""
+    if key and key in _DURATION_CACHE:
+        return _DURATION_CACHE[key]
+    ff = _ffmpeg_path()
+    probe = os.path.join(os.path.dirname(ff), "ffprobe.exe")
+    if not os.path.isfile(probe):
+        probe = "ffprobe"
+    url = "http://127.0.0.1:%d/api/zip-raw?name=%s&entry=%s" % (
+        port, quote(zip_name, safe=""), quote(entry, safe=""))
+    dur = 0.0
+    try:
+        out = subprocess.run([probe, "-v", "error", "-show_entries", "format=duration",
+                              "-of", "default=nw=1:nk=1", url],
+                             capture_output=True, timeout=40).stdout.decode("utf-8", "replace")
+        dur = float(out.strip().splitlines()[0])
+    except Exception:
+        dur = 0.0
+    if dur > 0 and key:
+        _DURATION_CACHE[key] = dur
+    return dur
+
 def load_access_tokens():
     """启动时把登录令牌读回来，避免重启后所有人都被踢下线。"""
     try:
@@ -1171,7 +1306,7 @@ def verify_captcha(token, answer):
 ADMIN_GUARD = FailGuard(max_fails=15, lock_seconds=3600)
 DELETE_GUARD = FailGuard(max_fails=15, lock_seconds=3600)
 
-ACCESS_PUBLIC_EXACT = {"/", "/index.html", "/favicon.ico", "/admin", "/admin.html", "/diag", "/access-login"}
+ACCESS_PUBLIC_EXACT = {"/", "/index.html", "/favicon.ico", "/admin", "/admin.html", "/diag", "/access-login", "/api/zip-raw"}
 ACCESS_PUBLIC_PREFIX = ("/static/", "/api/access/", "/api/admin/", "/dl/")
 
 
@@ -1595,6 +1730,162 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                 json_response(self, {"ok": False, "error": str(exc)}, 500)
                 return
             self.send_file(fp)
+            return
+        if path == "/api/zip-raw":
+            # 只给本机 ffmpeg 用的原始条目服务（支持 Range，便于 -ss 快速跳转）
+            if self.client_address[0] not in ("127.0.0.1", "::1"):
+                self.send_error(403)
+                return
+            qsr = parse_qs(parsed.query)
+            zname = (qsr.get("name") or [""])[0]
+            entry = (qsr.get("entry") or [""])[0]
+            zfull = safe_zip_path(zname)
+            if not zfull or not entry:
+                self.send_error(404)
+                return
+            try:
+                zf = zipfile.ZipFile(zfull)
+                info = zf.getinfo(entry)
+            except (KeyError, OSError, zipfile.BadZipFile):
+                self.send_error(404)
+                return
+            size = info.file_size
+            start, end = 0, size - 1
+            partial = False
+            rh = self.headers.get("Range", "")
+            if rh.startswith("bytes=") and "," not in rh:
+                spec = rh[6:].strip()
+                try:
+                    if "-" in spec:
+                        a, b = spec.split("-", 1)
+                        start = int(a) if a else 0
+                        end = int(b) if b else size - 1
+                        end = min(end, size - 1)
+                        partial = True
+                except ValueError:
+                    start, end, partial = 0, size - 1, False
+            length = max(0, end - start + 1)
+            self.send_response(206 if partial else 200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(length))
+            self.send_header("Accept-Ranges", "bytes")
+            if partial:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+            self.end_headers()
+            try:
+                src = zf.open(info)
+                if start > 0:
+                    src.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = src.read(min(1 << 20, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+                src.close()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                try:
+                    zf.close()
+                except Exception:
+                    pass
+            return
+        if path == "/api/zip-duration":
+            qsd = parse_qs(parsed.query)
+            zname = (qsd.get("name") or [""])[0]
+            entry = (qsd.get("entry") or [""])[0]
+            dur = probe_video_duration(zname, entry, self.server.server_address[1])
+            json_response(self, {"ok": dur > 0, "duration": round(dur, 3)})
+            return
+        if path == "/api/zip-stream":
+            # 边转边播：t>0 时从那一秒开始转（输入侧 seek，走本机 /api/zip-raw 的 Range），
+            # 输出 fragmented MP4 直接 chunked 推给浏览器。适合慢隧道从头看到尾。
+            qsv = parse_qs(parsed.query)
+            zname = (qsv.get("name") or [""])[0]
+            entry = (qsv.get("entry") or [""])[0]
+            if preview_kind(entry) != "video":
+                json_response(self, {"ok": False, "error": "只有视频支持边转边播"}, 400)
+                return
+            zfull = safe_zip_path(zname)
+            if not zfull:
+                json_response(self, {"ok": False, "error": "压缩包不存在"}, 404)
+                return
+            try:
+                with zipfile.ZipFile(zfull) as _zf:
+                    _zf.getinfo(entry)
+            except (KeyError, OSError, zipfile.BadZipFile):
+                json_response(self, {"ok": False, "error": "压缩包里的条目不存在"}, 404)
+                return
+            try:
+                start_at = max(0.0, float((qsv.get("t") or ["0"])[0] or 0))
+            except ValueError:
+                start_at = 0.0
+            ff = _ffmpeg_path()
+            tail = [ "-vf", "scale=-2:480,fps=24",
+                     "-pix_fmt", "yuv420p",
+                     "-profile:v", "main", "-level", "4.0",
+                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "34",
+                     "-c:a", "aac", "-b:a", "48k", "-ac", "1",
+                     "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                     "-f", "mp4", "pipe:1"]
+            stop = {"v": False}
+            if start_at > 0:
+                port = self.server.server_address[1]
+                raw_url = "http://127.0.0.1:%d/api/zip-raw?name=%s&entry=%s" % (
+                    port, quote(zname, safe=""), quote(entry, safe=""))
+                cmd = [ff, "-hide_banner", "-loglevel", "error",
+                       "-ss", "%.3f" % start_at, "-i", raw_url] + tail
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        bufsize=0)
+            else:
+                cmd = [ff, "-hide_banner", "-loglevel", "error", "-i", "pipe:0"] + tail
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        bufsize=0)
+
+                def _feed():
+                    try:
+                        with zipfile.ZipFile(zfull) as zf2:
+                            with zf2.open(zf2.getinfo(entry)) as src2:
+                                while not stop["v"]:
+                                    buf = src2.read(1 << 20)
+                                    if not buf:
+                                        break
+                                    proc.stdin.write(buf)
+                    except (BrokenPipeError, OSError):
+                        pass
+                    finally:
+                        try:
+                            proc.stdin.close()
+                        except Exception:
+                            pass
+                    stop["v"] = True
+
+                threading.Thread(target=_feed, daemon=True).start()
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                while True:
+                    chunk = proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(b"%X\r\n" % len(chunk) + chunk + b"\r\n")
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                stop["v"] = True
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
             return
         if path == "/api/zip-file":
             qsz = parse_qs(parsed.query)

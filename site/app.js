@@ -763,6 +763,7 @@
   }
 
   function closePreview() {
+    pvTeardownStream();
     if (pvEscHandler) {
       document.removeEventListener("keydown", pvEscHandler);
       pvEscHandler = null;
@@ -931,7 +932,333 @@
     ui.wrap.appendChild(tools);
   }
 
+  // ---- 大视频：边转边播 + 时长总览（拖到几分几秒，就从那一段开始往后转） ----
+  // 服务端 /api/zip-stream?t=秒 会在输入侧做 seek（走 /api/zip-raw 的 Range），
+  // 所以"拖到某处"= 用新的 t 重开一条流，然后照旧一股劲往后面转，放过的部分不留盘。
+  var pvStreamTimer = null;
+  var pvStreamTeardown = null;
+
+  function pvTeardownStream() {
+    if (pvStreamTimer) { clearInterval(pvStreamTimer); pvStreamTimer = null; }
+    if (pvStreamTeardown) {
+      try { pvStreamTeardown(); } catch (e) {}
+      pvStreamTeardown = null;
+    }
+  }
+
+  function pvFmtTime(sec) {
+    sec = Math.max(0, Math.floor(Number(sec) || 0));
+    var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    var mm = (m < 10 ? "0" : "") + m;
+    var ss = s < 10 ? "0" + s : "" + s;
+    return (h > 0 ? h + ":" : "") + mm + ":" + ss;
+  }
+
+  function pvStreamPreview(stage, zipName, entry) {
+    var streamUrl = "/api/zip-stream?name=" + encodeURIComponent(zipName) +
+                    "&entry=" + encodeURIComponent(entry.name);
+    var durUrl = "/api/zip-duration?name=" + encodeURIComponent(zipName) +
+                 "&entry=" + encodeURIComponent(entry.name);
+    var mediaUrl = "/api/zip-media?name=" + encodeURIComponent(zipName) +
+                   "&entry=" + encodeURIComponent(entry.name);
+
+    stage.innerHTML = "";
+    var wrap = document.createElement("div");
+    wrap.className = "pv-stream";
+
+    var vidBox = document.createElement("div");
+    vidBox.className = "pv-stream-video";
+    var v = document.createElement("video");
+    v.playsInline = true;
+    v.muted = true;          // 先静音自动播，绕开浏览器「有声视频不许自动播」
+    v.preload = "auto";
+    v.style.aspectRatio = "16 / 9";   // 元数据还没到之前先撑出正确比例，免得黑框塌成一条
+    v.addEventListener("loadedmetadata", function () { v.style.aspectRatio = ""; });
+    vidBox.appendChild(v);
+
+    var note = document.createElement("div");
+    note.className = "pv-note pv-stream-note";
+    note.textContent = "正在准备完整预览…";
+    vidBox.appendChild(note);
+
+    // ---------------- 控制条 ----------------
+    var ctl = document.createElement("div");
+    ctl.className = "pv-ctl";
+
+    var btnPlay = document.createElement("button");
+    btnPlay.type = "button";
+    btnPlay.className = "pv-btn";
+    btnPlay.textContent = "❚❚";
+    btnPlay.title = "播放 / 暂停";
+
+    var timeLabel = document.createElement("span");
+    timeLabel.className = "pv-ctl-time";
+    timeLabel.textContent = "00:00 / --:--";
+
+    var tl = document.createElement("div");
+    tl.className = "pv-tl is-dim";
+    tl.title = "拖到几分几秒，就从那一段开始往后转";
+    var track = document.createElement("div");
+    track.className = "pv-tl-track";
+    var load = document.createElement("i");
+    load.className = "pv-tl-load";
+    var fill = document.createElement("i");
+    fill.className = "pv-tl-fill";
+    track.appendChild(load);
+    track.appendChild(fill);
+    var knob = document.createElement("b");
+    knob.className = "pv-tl-knob";
+    var tip = document.createElement("span");
+    tip.className = "pv-tl-tip";
+    tip.hidden = true;
+    tl.appendChild(track);
+    tl.appendChild(knob);
+    tl.appendChild(tip);
+
+    var btnSound = document.createElement("button");
+    btnSound.type = "button";
+    btnSound.className = "pv-btn";
+    btnSound.textContent = "🔇";
+    btnSound.title = "声音";
+    var btnFull = document.createElement("button");
+    btnFull.type = "button";
+    btnFull.className = "pv-btn";
+    btnFull.textContent = "⛶";
+    btnFull.title = "全屏";
+
+    ctl.appendChild(btnPlay);
+    ctl.appendChild(timeLabel);
+    ctl.appendChild(tl);
+    ctl.appendChild(btnSound);
+    ctl.appendChild(btnFull);
+
+    var hint = document.createElement("div");
+    hint.className = "pv-stream-hint";
+    hint.textContent = "按住上边的进度条拖到任意位置，就从那一段开始往后转（之前放过的不会保留，往回拖要重新转）";
+
+    wrap.appendChild(vidBox);
+    wrap.appendChild(ctl);
+    wrap.appendChild(hint);
+    stage.appendChild(wrap);
+
+    var dur = 0;            // 整片时长（秒）
+    var base = 0;           // 当前这条流是从第几秒开始转的
+    var scrubbing = false;  // 正在拖
+    var scrubAt = 0;        // 拖动时手指停在的位置（秒）
+
+    function absPos() { return base + (v.currentTime || 0); }
+
+    function loadedEnd() {
+      try {
+        if (v.buffered && v.buffered.length) return base + v.buffered.end(v.buffered.length - 1);
+      } catch (e) {}
+      return absPos();
+    }
+
+    function paint() {
+      var pos = scrubbing ? scrubAt : absPos();
+      var pct = dur > 0 ? Math.max(0, Math.min(100, pos / dur * 100)) : 0;
+      fill.style.width = pct.toFixed(2) + "%";
+      knob.style.left = pct.toFixed(2) + "%";
+      if (dur > 0) {
+        var lp = Math.max(pct, Math.min(100, loadedEnd() / dur * 100));
+        load.style.width = lp.toFixed(2) + "%";
+      }
+      timeLabel.textContent = pvFmtTime(pos) + " / " + (dur > 0 ? pvFmtTime(dur) : "--:--");
+    }
+
+    function startStream(sec, quiet, keepPaused) {
+      sec = Math.max(0, Math.min(sec, dur > 0 ? Math.max(0, dur - 0.5) : sec));
+      base = sec;
+      if (!quiet) {
+        note.hidden = false;
+        note.textContent = keepPaused
+          ? "已定位到 " + pvFmtTime(sec) + "，点播放键开始"
+          : "正在从 " + pvFmtTime(sec) + " 开始转这一段…";
+      }
+      var src = streamUrl + "&t=" + sec.toFixed(2) + "&_=" + Date.now();
+      v.style.aspectRatio = "16 / 9";   // 换源后元数据要重来一遍，先撑住比例
+      v.src = src;
+      try { v.load(); } catch (e) {}
+      if (!keepPaused) {
+        var p = v.play();
+        if (p && typeof p.catch === "function") p.catch(function () {});
+      }
+      paint();
+    }
+
+    // ---------- 进度条交互 ----------
+    function ratioAt(ev) {
+      var r = tl.getBoundingClientRect();
+      if (!r.width) return 0;
+      return Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width));
+    }
+
+    tl.addEventListener("pointermove", function (ev) {
+      if (!(dur > 0)) return;
+      var ratio = ratioAt(ev), sec = ratio * dur;
+      tip.hidden = false;
+      tip.style.left = (ratio * 100).toFixed(2) + "%";
+      tip.textContent = scrubbing ? "从 " + pvFmtTime(sec) + " 开始" : pvFmtTime(sec);
+      if (scrubbing) {
+        scrubAt = sec;
+        paint();
+      }
+    });
+
+    tl.addEventListener("pointerdown", function (ev) {
+      if (!(dur > 0)) return;
+      if (ev.button !== undefined && ev.button !== 0) return;
+      scrubbing = true;
+      scrubAt = ratioAt(ev) * dur;
+      try { tl.setPointerCapture(ev.pointerId); } catch (e) {}
+      tip.hidden = false;
+      paint();
+      ev.preventDefault();
+    });
+
+    function endScrub(ev) {
+      if (!scrubbing) return;
+      scrubbing = false;
+      try { tl.releasePointerCapture(ev.pointerId); } catch (e) {}
+      tip.hidden = true;
+      var wasPaused = v.paused;
+      startStream(scrubAt, false, wasPaused);
+    }
+
+    tl.addEventListener("pointerup", endScrub);
+    tl.addEventListener("pointercancel", endScrub);
+    tl.addEventListener("pointerleave", function () { if (!scrubbing) tip.hidden = true; });
+
+    // ---------- 播放器事件 ----------
+    vidBox.addEventListener("click", function (ev) {
+      if (ev.target.closest && ev.target.closest("button")) return;
+      if (v.paused) {
+        var p = v.play();
+        if (p && typeof p.catch === "function") p.catch(function () {});
+      } else {
+        v.pause();
+      }
+    });
+
+    v.addEventListener("play", function () { btnPlay.textContent = "❚❚"; });
+    v.addEventListener("pause", function () { btnPlay.textContent = "▶"; });
+    v.addEventListener("playing", function () {
+      note.hidden = true;
+      btnPlay.textContent = "❚❚";
+    });
+    v.addEventListener("waiting", function () {
+      note.hidden = false;
+      note.textContent = "缓冲这一段…";
+    });
+    v.addEventListener("ended", function () {
+      note.hidden = false;
+      note.textContent = "已经放到视频结尾了";
+      paint();
+    });
+    v.addEventListener("timeupdate", paint);
+    v.addEventListener("progress", paint);
+
+    v.addEventListener("error", function () {
+      var code = v.error ? v.error.code : 0;
+      if (code === 1) return;          // 换源时的 abort，不算错
+      note.hidden = false;
+      note.textContent = "这一段转不出来，可以往前后换个位置再试，或者点下面的「只看前 60 秒」";
+    });
+
+    btnPlay.addEventListener("click", function () {
+      if (v.paused) {
+        var p = v.play();
+        if (p && typeof p.catch === "function") p.catch(function () {});
+      } else {
+        v.pause();
+      }
+    });
+
+    btnSound.addEventListener("click", function () {
+      v.muted = !v.muted;
+      btnSound.textContent = v.muted ? "🔇" : "🔊";
+    });
+
+    btnFull.addEventListener("click", function () {
+      var box = vidBox;
+      try {
+        if (document.fullscreenElement) document.exitFullscreen();
+        else if (box.requestFullscreen) box.requestFullscreen();
+        else if (v.webkitEnterFullscreen) v.webkitEnterFullscreen();
+      } catch (e) {}
+    });
+
+    // ---------- 时长总览：先拿到总时长，进度条才能拖 ----------
+    timeLabel.textContent = "00:00 / 读取总时长…";
+    fetch(durUrl, { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!stage.isConnected) return;
+        if (j && j.ok && Number(j.duration) > 0) {
+          dur = Number(j.duration);
+          tl.classList.remove("is-dim");
+          hint.textContent = "总长 " + pvFmtTime(dur) + " · 按住进度条拖到任意位置，就从那一段开始往后转";
+        } else {
+          hint.textContent = "这个视频读不出总时长，只能从头往后放";
+        }
+        paint();
+      })
+      .catch(function () {
+        if (!stage.isConnected) return;
+        hint.textContent = "总时长没取到，进度条暂时拖不了，可以点下面的「只看前 60 秒」";
+      });
+
+    pvStreamTimer = setInterval(function () {
+      if (!stage.isConnected) { pvTeardownStream(); return; }
+      paint();
+    }, 250);
+
+    pvStreamTeardown = function () {
+      try { v.pause(); } catch (e) {}
+      try { v.removeAttribute("src"); v.load(); } catch (e) {}
+    };
+
+    startStream(0, true);
+    paint();
+
+    // 起播没动静就给个明确提示，别让人对着黑框猜
+    setTimeout(function () {
+      if (!stage.isConnected || !v.isConnected) return;
+      if ((v.currentTime || 0) > 0.3 || !v.paused) return;
+      note.hidden = false;
+      note.textContent = "还没起播，点一下画面或下面的播放键试试";
+    }, 12000);
+
+    // ---------- 底部工具 ----------
+    var tools = document.createElement("div");
+    tools.className = "pv-media-tools";
+    var alt = document.createElement("button");
+    alt.type = "button";
+    alt.className = "pv-dl";
+    alt.textContent = "只看前 60 秒（可自由拖动）";
+    alt.addEventListener("click", function () {
+      pvTeardownStream();
+      var ui2 = pvMediaShell(stage, "正在准备 60 秒预览…");
+      pvFetchBlob(mediaUrl, ui2).then(function (blob) {
+        if (!stage.isConnected) return;
+        pvPlayMedia(stage, ui2, blob, zipName, entry.name, "video");
+      }).catch(function (e) {
+        if (stage.isConnected) pvShowFailure(ui2, "预览加载失败：" + ((e && e.message) || "未知原因"), zipName);
+      });
+    });
+    tools.appendChild(alt);
+    var dl2 = document.createElement("a");
+    dl2.className = "pv-dl";
+    dl2.href = "/download/" + encodeURIComponent(zipName);
+    dl2.setAttribute("download", zipName);
+    dl2.textContent = "下载压缩包";
+    tools.appendChild(dl2);
+    wrap.appendChild(tools);
+  }
+
   function renderPreview(zipName, entry, stage) {
+    pvTeardownStream();
     pvRevokeBlobs();
     var url = "/api/zip-file?name=" + encodeURIComponent(zipName) +
               "&entry=" + encodeURIComponent(entry.name);
@@ -939,7 +1266,10 @@
     var mediaUrl = "/api/zip-media?name=" + encodeURIComponent(zipName) +
                    "&entry=" + encodeURIComponent(entry.name);
     var kind = entry.kind;
-    if (kind === "video" || kind === "audio") {
+    if (kind === "video" && Number(entry.size) > 100 * 1024 * 1024) {
+      // 大视频：边转边播整片 + 时长总览（拖到几分几秒就从那段开始往后转）
+      pvStreamPreview(stage, zipName, entry);
+    } else if (kind === "video" || kind === "audio") {
       var big = kind === "video" && Number(entry.size) > 300 * 1024 * 1024;
       var ui = pvMediaShell(stage, big
         ? "这个视频很大，只转前 60 秒做预览<br>首次要转码，可能要几十秒…"

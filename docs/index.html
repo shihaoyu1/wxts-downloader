@@ -104,6 +104,15 @@
     <p>如果要下的是「单连接被限速」的源，把连接数拉到 <code>96 极限</code>；对方按 IP 整体限速时，任何客户端都突破不了物理上限。</p>
   </section>
 
+  <section>
+    <h2>网页端也能直接看，不用先下载</h2>
+    <div class="grid">
+      <div class="card"><h3>边转边播</h3><p>大视频由服务端从 ZIP 里顺序读、实时转成 480p 的 fragmented MP4 推给浏览器，全程不写磁盘。</p></div>
+      <div class="card"><h3>时长总览</h3><p>进度条拖到几分几秒，就从那一段重新起转、继续往后放；输入侧 seek，不是先转完再切。</p></div>
+      <div class="card"><h3>小文件先载入</h3><p>几 MB 的预览先在浏览器整份载入再播——隧道只有一两百 KB/s 时，一边下一边播必定卡在第一帧。</p></div>
+    </div>
+  </section>
+
   <div class="disclaimer">
     <strong>免责声明</strong><br>
     本项目是个人爱好者出于对《绝区零》中「妄想天使」（Angels of Delusion）的喜爱做的非商业作品，
