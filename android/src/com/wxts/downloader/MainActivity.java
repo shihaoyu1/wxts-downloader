@@ -59,7 +59,7 @@ import javax.net.ssl.X509TrustManager;
 
 /* JADX INFO: loaded from: classes.dex */
 public class MainActivity extends Activity {
-    public static final String AppVersion = "2.3";
+    public static final String AppVersion = "2.4";
     private static final int REQ_PICK_DIR = 1001;
     private static final int DEFAULT_THREADS = 16;
     /** 可选连接数：普通 / 极限 / 过载 */
@@ -85,6 +85,10 @@ public class MainActivity extends Activity {
     private TextView probeLabel;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private volatile boolean running = false;
+    /** 用户点了停止：所有在途连接会被 disconnect，卡住的读立刻抛异常 */
+    private volatile boolean canceling = false;
+    private final java.util.List<HttpURLConnection> activeConns =
+            java.util.Collections.synchronizedList(new java.util.ArrayList<HttpURLConnection>());
     private final AtomicLong gotBytes = new AtomicLong(0);
     private long totalBytes = 0;
     /** 多源：同一个文件的若干镜像 */
@@ -221,13 +225,18 @@ public class MainActivity extends Activity {
         this.startBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                if (running) {
+                    // 停止：先断所有在途连接，卡在 read 上的线程才会立刻退出
+                    canceling = true;
+                    startBtn.setText("停止中…");
+                    startBtn.setEnabled(false);
+                    setStatus("正在停止…");
+                    cancelActive();
+                    return;
+                }
                 String u = urlInput.getText().toString().trim();
                 if (TextUtils.isEmpty(u)) {
                     toast("先粘贴下载链接");
-                    return;
-                }
-                if (running) {
-                    toast("正在下载中…");
                     return;
                 }
                 startDownload(u);
@@ -780,16 +789,29 @@ private static final String DISCLAIMER =
         }
     }
 
+    /** 断掉所有在途连接，让阻塞的 read 立刻抛异常 */
+    private void cancelActive() {
+        synchronized (activeConns) {
+            for (HttpURLConnection c : activeConns) {
+                try { c.disconnect(); } catch (Exception ignored) { }
+            }
+            activeConns.clear();
+        }
+    }
+
     /* JADX INFO: Access modifiers changed from: private */
     public void startDownload(final String str) {
         this.running = true;
+        this.canceling = false;
+        this.activeConns.clear();
+        this.startBtn.setText("停止");
+        this.startBtn.setEnabled(true);
         this.gotBytes.set(0L);
         this.totalBytes = 0L;
         this.startTime = System.currentTimeMillis();
         this.logBuf.setLength(0);
         this.logText.setText("");
         this.bar.setProgress(0);
-        this.startBtn.setEnabled(false);
         setStatus("探测文件大小…");
         log("链接：" + str);
         try {
@@ -813,6 +835,7 @@ private static final String DISCLAIMER =
                         runnable = new Runnable() { // from class: com.wxts.downloader.MainActivity.11.1
                             @Override // java.lang.Runnable
                             public void run() {
+                                MainActivity.this.startBtn.setText("开始下载");
                                 MainActivity.this.startBtn.setEnabled(true);
                             }
                         };
@@ -824,6 +847,7 @@ private static final String DISCLAIMER =
                         runnable = new Runnable() { // from class: com.wxts.downloader.MainActivity.11.1
                             @Override // java.lang.Runnable
                             public void run() {
+                                MainActivity.this.startBtn.setText("开始下载");
                                 MainActivity.this.startBtn.setEnabled(true);
                             }
                         };
@@ -834,7 +858,8 @@ private static final String DISCLAIMER =
                     MainActivity.this.ui.post(new Runnable() { // from class: com.wxts.downloader.MainActivity.11.1
                         @Override // java.lang.Runnable
                         public void run() {
-                            MainActivity.this.startBtn.setEnabled(true);
+                            MainActivity.this.startBtn.setText("开始下载");
+                                MainActivity.this.startBtn.setEnabled(true);
                         }
                     });
                     throw th;
@@ -913,7 +938,7 @@ private static final String DISCLAIMER =
                 @Override
                 public void run() {
                     try {
-                        while (MainActivity.this.running) {
+                        while (MainActivity.this.running && !MainActivity.this.canceling) {
                             long idx = nextChunk.getAndIncrement();
                             long s = idx * chunkSize;
                             if (s >= jProbeSize) {
@@ -938,7 +963,7 @@ private static final String DISCLAIMER =
         Thread thread2 = new Thread(new Runnable() { // from class: com.wxts.downloader.MainActivity.13
             @Override // java.lang.Runnable
             public void run() {
-                while (MainActivity.this.running) {
+                while (MainActivity.this.running && !MainActivity.this.canceling) {
                     long j3 = MainActivity.this.gotBytes.get();
                     final int i3 = jProbeSize > 0 ? (int) ((1000 * j3) / jProbeSize) : 0;
                     final String str3 = MainActivity.human(j3) + " / " + MainActivity.human(jProbeSize) + "  " + (((double) i3) / 10.0d) + "%  " + MainActivity.this.speedText(j3);
@@ -964,6 +989,11 @@ private static final String DISCLAIMER =
         }
         this.running = false;
         thread2.join(1000L);
+        if (canceling) {
+            log("[!] 已取消（文件不完整）");
+            setStatus("已停止（文件不完整）");
+            throw new Exception("已取消");
+        }
         if (!zArr3[0]) {
             log("下载完成，保存到相册/下载目录…");
             String strPublishToDownloads = publishToDownloads(file3, str2);
@@ -1049,28 +1079,32 @@ private static final String DISCLAIMER =
     public void downloadChunk(File file, long start, long end) throws Exception {
         long pos = start;
         int attempt = 0;
-        while (pos <= end && this.running) {
+        while (pos <= end && this.running && !this.canceling) {
             String u = pickSource();
             int idx = sourceIndex(u);
+            HttpURLConnection conn = null;
             try {
-                HttpURLConnection conn = open(u, pos, end);
+                conn = open(u, pos, end);
+                this.activeConns.add(conn);
                 InputStream in = conn.getInputStream();
                 RandomAccessFile out = new RandomAccessFile(file, "rw");
                 out.seek(pos);
                 byte[] buf = new byte[262144];
                 int n;
-                while (pos <= end && (n = in.read(buf)) > 0) {
+                while (pos <= end && !this.canceling && (n = in.read(buf)) > 0) {
                     out.write(buf, 0, n);
                     pos += n;
                     this.gotBytes.addAndGet(n);
                 }
                 out.close();
                 in.close();
-                conn.disconnect();
-                if (pos > end) {
+                if (pos > end || this.canceling) {
                     return;
                 }
             } catch (Exception e) {
+                if (this.canceling) {
+                    return;                 // 用户点了停止，disconnect 会抛异常，直接退出
+                }
                 if (idx >= 0) {
                     this.srcFails[idx] = this.srcFails[idx] + 1;
                 }
@@ -1078,6 +1112,11 @@ private static final String DISCLAIMER =
                     throw e;
                 }
                 Thread.sleep(300L * Math.min(attempt, 4));
+            } finally {
+                if (conn != null) {
+                    this.activeConns.remove(conn);
+                    try { conn.disconnect(); } catch (Exception ignored) { }
+                }
             }
         }
     }
