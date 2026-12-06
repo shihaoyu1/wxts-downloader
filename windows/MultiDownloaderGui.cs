@@ -54,7 +54,7 @@ public class MainForm : Form
     private readonly List<HttpWebRequest> activeRequests = new List<HttpWebRequest>();
     private Image banner;
     private const int BannerH = 138;
-    public const string AppVersion = "2.6";
+    public const string AppVersion = "2.7";
     private TextBox saveDirBox;
     private GlassButton browseBtn;
     private GlassButton updateBtn;
