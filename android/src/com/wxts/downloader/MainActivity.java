@@ -59,7 +59,7 @@ import javax.net.ssl.X509TrustManager;
 
 /* JADX INFO: loaded from: classes.dex */
 public class MainActivity extends Activity {
-    public static final String AppVersion = "2.6";
+    public static final String AppVersion = "2.7";
     private static final int REQ_PICK_DIR = 1001;
     private static final int DEFAULT_THREADS = 16;
     /** 可选连接数：普通 / 极限 / 过载 */
@@ -195,10 +195,15 @@ public class MainActivity extends Activity {
             @Override
             public View getView(int position, View convertView, android.view.ViewGroup parent) {
                 TextView tv = new TextView(MainActivity.this);
-                tv.setText(THREAD_CHOICES[position]);
+                // 收起状态只显示「256 过载 ▾」，完整备注放下拉里，避免一行放不下折成三行
+                String label = THREAD_CHOICES[position];
+                int dot = label.indexOf('·');
+                tv.setText(dot > 0 ? label.substring(0, dot) + " ▾" : label);
                 tv.setTextColor(TXT);
                 tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
                 tv.setGravity(Gravity.CENTER_VERTICAL);
+                tv.setSingleLine(true);
+                tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 tv.setPadding(dp(10), 0, dp(6), 0);
                 return tv;
             }
@@ -219,6 +224,7 @@ public class MainActivity extends Activity {
         };
         this.threadSpinner.setAdapter(threadAdapter);
         this.threadSpinner.setPopupBackgroundResource(android.R.color.transparent);
+        this.threadSpinner.setDropDownWidth(dp(290));   // 下拉要比收起状态宽，才放得下完整备注
         this.threadSpinner.setBackgroundColor(0x00000000);
         LinearLayout spinnerBox = new LinearLayout(this);
         spinnerBox.setBackground(glassBg(10));
