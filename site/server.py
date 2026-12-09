@@ -79,6 +79,10 @@ except ValueError:
 DEFAULT_PORT = int(os.environ.get("NB_PORT", "8000"))
 
 # 已经压缩过的格式直接存储，节省 CPU；其余使用 deflate
+# 上传的文件本身已经是压缩包时，原样保存（不再套一层 zip）
+# 否则「加密的 foo.zip」会变成「foo.zip.zip」，既不能预览也不能解密
+ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz",
+                ".iso", ".cab", ".zipx", ".001"}
 STORE_EXTS = {
     ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v",
     ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wav", ".opus",
@@ -1200,6 +1204,30 @@ def unique_path(path, used):
         n += 1
 
 
+def safe_record_path(name):
+    """下载 / 删除用的路径校验：允许 zip 以外的常见压缩包格式"""
+    if not name or "/" in name or "\\" in name or name.startswith("."):
+        return None
+    if os.path.splitext(name)[1].lower() not in ARCHIVE_EXTS:
+        return None
+    full = os.path.realpath(os.path.join(ZIP_DIR, name))
+    if os.path.dirname(full) != os.path.realpath(ZIP_DIR) or not os.path.isfile(full):
+        return None
+    return full
+
+
+def unique_record_name(stem, ext):
+    """原样保存压缩包时找不冲突的文件名（保留原扩展名）"""
+    candidate = stem
+    n = 2
+    while True:
+        filename = candidate + ext
+        path = os.path.join(ZIP_DIR, filename)
+        if not os.path.exists(path) and not os.path.exists(path + ".meta.json"):
+            return filename, path
+        candidate = "%s (%d)" % (stem, n)
+        n += 1
+
 def unique_zip_name(stem):
     """给压缩包找一个不冲突的文件名，返回 (文件名, 完整路径)。"""
     candidate = stem
@@ -1237,9 +1265,11 @@ def list_zips():
     except OSError:
         entries = []
     for entry in entries:
-        if not entry.is_file() or not entry.name.lower().endswith(".zip"):
+        if not entry.is_file() or entry.name.startswith("."):
             continue
-        if entry.name.startswith("."):
+        low = entry.name.lower()
+        ext = os.path.splitext(low)[1]
+        if ext not in ARCHIVE_EXTS:      # 普通 .zip 和原样保存的 .rar/.7z 都算记录
             continue
         try:
             st = entry.stat()
@@ -1251,6 +1281,8 @@ def list_zips():
             "size": st.st_size,
             "mtime": int(st.st_mtime),
             "kind": meta.get("kind", "files"),
+            "ext": ext,
+            "previewable": ext == ".zip",
             "file_count": meta.get("file_count"),
             "total_bytes": meta.get("total_bytes"),
             "created": meta.get("created", st.st_mtime),
@@ -2085,12 +2117,11 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             # 生成 30 分钟有效的下载直链（需要站内登录；链接本身可脱离 Cookie 使用）
             qs1 = parse_qs(parsed.query)
             want = (qs1.get("name") or [""])[0]
-            if not want or "/" in want or "\\" in want or not want.lower().endswith(".zip"):
+            if not want or "/" in want or "\\" in want:
                 json_response(self, {"ok": False, "error": "文件名不合法"}, 400)
                 return
-            full = os.path.realpath(os.path.join(ZIP_DIR, want))
-            if os.path.dirname(full) != os.path.realpath(ZIP_DIR) or not os.path.isfile(full):
-                json_response(self, {"ok": False, "error": "文件不存在"}, 404)
+            if not safe_record_path(want):
+                json_response(self, {"ok": False, "error": "文件不存在或格式不支持"}, 404)
                 return
             tok = make_dl_token(want)
             json_response(self, {
@@ -2136,6 +2167,10 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
         if path == "/api/zip-list":
             qsz = parse_qs(parsed.query)
             zname = (qsz.get("name") or [""])[0]
+            if os.path.splitext(zname)[1].lower() != ".zip":
+                json_response(self, {"ok": False,
+                                     "error": "这个格式不能在线预览，下载后本地解压即可（.zip 才能列目录/预览）"}, 400)
+                return
             data = zip_entry_list(zname)
             if data is None:
                 json_response(self, {"ok": False, "error": "压缩包不存在或已损坏"}, 404)
@@ -2512,29 +2547,23 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             if not sep or not name:
                 self.send_error(404)
                 return
-            if not name.lower().endswith(".zip") or "/" in name or "\\" in name:
+            full_dl = safe_record_path(name)
+            if not full_dl:
                 self.send_error(404)
                 return
             if not check_dl_token(tok, name):
                 # 注意：状态行只能是 latin-1，中文放这里会抛 UnicodeEncodeError 并直接断连
                 self.send_error(403, "Link expired or invalid")
                 return
-            full = os.path.realpath(os.path.join(ZIP_DIR, name))
-            if os.path.dirname(full) != os.path.realpath(ZIP_DIR) or not os.path.isfile(full):
-                self.send_error(404)
-                return
-            self.send_file(full, download_name=name)
+            self.send_file(full_dl, download_name=name)
             return
         if path.startswith("/download/"):
             name = path[len("/download/"):]
-            if not name or "/" in name or "\\" in name or not name.lower().endswith(".zip"):
+            full_dl2 = safe_record_path(name)
+            if not full_dl2:
                 self.send_error(404)
                 return
-            full = os.path.realpath(os.path.join(ZIP_DIR, name))
-            if os.path.dirname(full) != os.path.realpath(ZIP_DIR) or not os.path.isfile(full):
-                self.send_error(404)
-                return
-            self.send_file(full, download_name=name)
+            self.send_file(full_dl2, download_name=name)
             return
         if path.startswith("/static/"):
             rel = path[len("/static/"):]
@@ -2820,11 +2849,11 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             }, 403)
             return
         DELETE_GUARD.clear(DELETE_GUARD._ip(self))
-        if not name or "/" in name or "\\" in name or not name.lower().endswith(".zip"):
+        full = safe_record_path(name)
+        if not name or "/" in name or "\\" in name:
             json_response(self, {"ok": False, "error": "文件名不合法"}, 400)
             return
-        full = os.path.realpath(os.path.join(ZIP_DIR, name))
-        if os.path.dirname(full) != os.path.realpath(ZIP_DIR) or not os.path.isfile(full):
+        if not full:
             json_response(self, {"ok": False, "error": "文件不存在"}, 404)
             return
         with ZIP_LOCK:
@@ -2952,6 +2981,60 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                     json_response(self, {"ok": False, "error": "文件名不合法：%s" % raw_path}, 400)
                     return
 
+            # ── 上传的本身已经是压缩包（.zip/.rar/.7z…）：原样保存，不套第二层 ──
+            #   以前「加密的 foo.zip」会被打成 foo.zip.zip，结果既不能预览也不能解密。
+            if kind != "folder" and len(file_parts) == 1:
+                orig_full = safe_paths[0].split("/")[-1]
+                orig_ext = os.path.splitext(orig_full)[1].lower()
+                if orig_ext in ARCHIVE_EXTS:
+                    stem_only = clean_zip_stem(os.path.splitext(orig_full)[0]) or "archive"
+                    set_status(token, phase="packing", percent=-1, name=stem_only)
+                    with ZIP_LOCK:
+                        final_name, final_path = unique_record_name(stem_only, orig_ext)
+                    tmp_raw = os.path.join(TMP_DIR, "build_%s.raw" % uuid.uuid4().hex)
+                    written = 0
+                    try:
+                        part = file_parts[0]
+                        part.file.seek(0)
+                        with open(tmp_raw, "wb") as out_f:
+                            while True:
+                                chunk = part.file.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                out_f.write(chunk)
+                                written += len(chunk)
+                                set_status(token, phase="packing", percent=-1)
+                        if written <= 0:
+                            set_status(token, phase="error", percent=0, error="文件是空的")
+                            json_response(self, {"ok": False, "error": "文件是空的"}, 400)
+                            return
+                        with ZIP_LOCK:
+                            os.replace(tmp_raw, final_path)
+                        tmp_raw = None
+                    finally:
+                        if tmp_raw and os.path.isfile(tmp_raw):
+                            try:
+                                os.remove(tmp_raw)
+                            except OSError:
+                                pass
+                    meta = {
+                        "name": final_name,
+                        "kind": "archive" if orig_ext != ".zip" else "files",
+                        "file_count": 1,
+                        "dir_count": 0,
+                        "total_bytes": written,
+                        "created": time.time(),
+                        "requested_name": stem_only,
+                        "saved_as_is": True,
+                        "ext": orig_ext,
+                    }
+                    write_meta(final_name, meta)
+                    set_status(token, phase="done", percent=100, name=final_name, size=written)
+                    print("  原样保存（不再二次压缩）：%s (%s)" % (final_name, human_size(written)))
+                    json_response(self, {"ok": True, "name": final_name, "size": written,
+                                         "kind": meta["kind"], "file_count": 1,
+                                         "saved_as_is": True})
+                    return
             zip_stem = clean_zip_stem(requested_name)
             if not zip_stem:
                 zip_stem = clean_zip_stem(os.path.splitext(os.path.basename(safe_paths[0]))[0])

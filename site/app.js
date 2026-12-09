@@ -1827,7 +1827,12 @@
 
     var pv = row.querySelector(".btn-preview");
     if (pv) {
-      pv.addEventListener("click", function () { openPreview(item); });
+      // .7z / .rar 这类原样保存的压缩包没法在线列目录，干脆不给「预览」按钮
+      if (item.previewable === false) {
+        pv.parentNode.removeChild(pv);
+      } else {
+        pv.addEventListener("click", function () { openPreview(item); });
+      }
     }
 
     var multi = row.querySelector(".btn-multi");
