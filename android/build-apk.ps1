@@ -38,37 +38,37 @@ if (-not ($Here -and (Test-Path (Join-Path $Here 'AndroidManifest.xml')))) {
 Set-Location $Here
 
 Write-Output "[1/8] clean"
-if (Test-Path (RP 'build')) { Remove-Item (RP 'build') -Recurse -Force }
-New-Item -ItemType Directory -Force -Path (RP 'build/gen'), (RP 'build/classes'), (RP 'build/dex') | Out-Null
+if (Test-Path (ToNativePath 'build')) { Remove-Item (ToNativePath 'build') -Recurse -Force }
+New-Item -ItemType Directory -Force -Path (ToNativePath 'build/gen'), (ToNativePath 'build/classes'), (ToNativePath 'build/dex') | Out-Null
 
 Write-Output "[2/8] aapt2 compile"
-& $Aapt2 compile --dir (RP 'res') -o (RP 'build/res.zip')
+& $Aapt2 compile --dir (ToNativePath 'res') -o (ToNativePath 'build/res.zip')
 if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed" }
 
 Write-Output "[3/8] aapt2 link"
-& $Aapt2 link -o (RP 'build/base.apk') -I $PLAT --manifest (RP 'AndroidManifest.xml') -R (RP 'build/res.zip') --java (RP 'build/gen') --auto-add-overlay
+& $Aapt2 link -o (ToNativePath 'build/base.apk') -I $PLAT --manifest (ToNativePath 'AndroidManifest.xml') -R (ToNativePath 'build/res.zip') --java (ToNativePath 'build/gen') --auto-add-overlay
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
 Write-Output "[4/8] javac"
-$SrcMain = RP 'src/com/wxts/downloader/MainActivity.java'
-$SrcSvc  = RP 'src/com/wxts/downloader/DownloadKeepAliveService.java'
-$SrcR    = RP 'build/gen/com/wxts/downloader/R.java'
-& $Javac -source 8 -target 8 -encoding UTF-8 -nowarn -bootclasspath $PLAT -d (RP 'build/classes') $SrcMain $SrcSvc $SrcR
+$SrcMain = ToNativePath 'src/com/wxts/downloader/MainActivity.java'
+$SrcSvc  = ToNativePath 'src/com/wxts/downloader/DownloadKeepAliveService.java'
+$SrcR    = ToNativePath 'build/gen/com/wxts/downloader/R.java'
+& $Javac -source 8 -target 8 -encoding UTF-8 -nowarn -bootclasspath $PLAT -d (ToNativePath 'build/classes') $SrcMain $SrcSvc $SrcR
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 # 相对路径（带 ./ 或 .\ 前缀，操作系统原生分隔符）—— 中文绝对路径会炸，必须相对
-$classes = Get-ChildItem (RP 'build/classes') -Recurse -Filter *.class | ForEach-Object { (Resolve-Path -Relative $_.FullName) }
+$classes = Get-ChildItem (ToNativePath 'build/classes') -Recurse -Filter *.class | ForEach-Object { (Resolve-Path -Relative $_.FullName) }
 Write-Output ("    classes: " + $classes.Count)
 
 Write-Output "[5/8] d8 (build-tools 35)"
 # @classes 是 PowerShell 数组展开（splatting）：把每个 .class 文件名作为独立参数传给 d8
-& $D8 --lib $PLAT --min-api 24 --output (RP 'build/dex') @classes
+& $D8 --lib $PLAT --min-api 24 --output (ToNativePath 'build/dex') @classes
 if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
-if (-not (Test-Path (RP 'build/dex/classes.dex'))) { throw "classes.dex missing" }
+if (-not (Test-Path (ToNativePath 'build/dex/classes.dex'))) { throw "classes.dex missing" }
 
 Write-Output "[6/8] zip classes.dex into apk"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$apkPath = (Resolve-Path (RP 'build/base.apk')).Path
-$dexPath = (Resolve-Path (RP 'build/dex/classes.dex')).Path
+$apkPath = (Resolve-Path (ToNativePath 'build/base.apk')).Path
+$dexPath = (Resolve-Path (ToNativePath 'build/dex/classes.dex')).Path
 $zip = [System.IO.Compression.ZipFile]::Open($apkPath, 'Update')
 try {
   $old = $zip.Entries | Where-Object { $_.FullName -eq 'classes.dex' }
@@ -77,21 +77,21 @@ try {
 } finally { $zip.Dispose() }
 
 Write-Output "[7/8] align + sign"
-& $ZipAlign -f -p 4 (RP 'build/base.apk') (RP 'build/aligned.apk')
+& $ZipAlign -f -p 4 (ToNativePath 'build/base.apk') (ToNativePath 'build/aligned.apk')
 if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }
-$ks = RP 'debug.keystore'
+$ks = ToNativePath 'debug.keystore'
 if (-not (Test-Path $ks)) {
   & $Keytool -genkeypair -keystore $ks -alias androiddebugkey -storepass android -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
   if ($LASTEXITCODE -ne 0) { throw "keytool failed" }
 }
-if (Test-Path (RP 'build/wxts-downloader.apk')) { Remove-Item (RP 'build/wxts-downloader.apk') -Force }
-& $ApkSigner sign --ks $ks --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey --out (RP 'build/wxts-downloader.apk') (RP 'build/aligned.apk')
+if (Test-Path (ToNativePath 'build/wxts-downloader.apk')) { Remove-Item (ToNativePath 'build/wxts-downloader.apk') -Force }
+& $ApkSigner sign --ks $ks --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey --out (ToNativePath 'build/wxts-downloader.apk') (ToNativePath 'build/aligned.apk')
 if ($LASTEXITCODE -ne 0) { throw "apksigner failed" }
-& $ApkSigner verify (RP 'build/wxts-downloader.apk')
+& $ApkSigner verify (ToNativePath 'build/wxts-downloader.apk')
 if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed" }
 
 Write-Output "[8/8] verify badging"
-& $Aapt2 dump badging (RP 'build/wxts-downloader.apk') | Select-Object -First 2
-$finalApk = (Resolve-Path (RP 'build/wxts-downloader.apk')).Path
+& $Aapt2 dump badging (ToNativePath 'build/wxts-downloader.apk') | Select-Object -First 2
+$finalApk = (Resolve-Path (ToNativePath 'build/wxts-downloader.apk')).Path
 Write-Output ("APK: " + $finalApk + "  size=" + (Get-Item $finalApk).Length)
 Write-Output "BUILD OK"
