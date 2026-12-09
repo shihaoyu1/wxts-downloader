@@ -118,21 +118,23 @@ jobs:
           if ($exe.Length -lt 200KB) { throw "exe suspiciously small: $($exe.Length)" }
 
       - name: 更新验签链端到端（FR-SEC-02：先验签 → 再落盘 → 再应用）
-        shell: pwsh
+        # 注意必须 shell:cmd —— pwsh 的 & 对 GUI 子系统 exe 不等待，$LASTEXITCODE
+        # 拿到的是上一条 python 的退出码；cmd 会等进程结束并如实传递退出码
+        shell: cmd
         run: |
-          # 1) 正常清单：签名与编译进去的公钥匹配 → --check-manifest 退出码 0
+          rem 1) 正常清单：签名与编译进去的公钥匹配 -- 退出码 0
           python tools/make_test_manifest.py site/update_key.json manifest.json 5
-          & .\WxtsDownloader-win.exe --check-manifest manifest.json 4
-          if ($LASTEXITCODE -ne 0) { throw "good manifest should pass, got $LASTEXITCODE" }
-          # 2) 篡改清单（版本号被换，签名保持旧值）→ 退出码 2
+          WxtsDownloader-win.exe --check-manifest manifest.json 4
+          if %ERRORLEVEL% NEQ 0 exit /b 1
+          rem 2) 篡改清单（版本号被换，签名保持旧值）-- 退出码 2
           python tools/make_test_manifest.py site/update_key.json manifest-bad.json 5 --tamper
-          & .\WxtsDownloader-win.exe --check-manifest manifest-bad.json 4
-          if ($LASTEXITCODE -ne 2) { throw "tampered manifest must exit 2, got $LASTEXITCODE" }
-          # 3) 防回滚：manifest_version 3 低于 floor 4 → 退出码 2
+          WxtsDownloader-win.exe --check-manifest manifest-bad.json 4
+          if %ERRORLEVEL% NEQ 2 exit /b 1
+          rem 3) 防回滚：manifest_version 3 低于 floor 4 -- 退出码 2
           python tools/make_test_manifest.py site/update_key.json manifest-old.json 3
-          & .\WxtsDownloader-win.exe --check-manifest manifest-old.json 4
-          if ($LASTEXITCODE -ne 2) { throw "rollback manifest must exit 2, got $LASTEXITCODE" }
-          Write-Output "UPDATE CHAIN E2E OK (verify / tamper-reject / anti-rollback)"
+          WxtsDownloader-win.exe --check-manifest manifest-old.json 4
+          if %ERRORLEVEL% NEQ 2 exit /b 1
+          echo UPDATE CHAIN E2E OK ^(verify / tamper-reject / anti-rollback^)
 
       - uses: actions/upload-artifact@v4
         with:
