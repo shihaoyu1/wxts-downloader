@@ -6,6 +6,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -28,12 +29,14 @@ internal static class Program
         Application.SetCompatibleTextRenderingDefault(false);
         string preset = null;
         bool autoStart = false;
+        bool offscreen = false;
         for (int i = 0; i < args.Length; i++)
         {
             if ((args[i] == "-u" || args[i] == "--url") && i + 1 < args.Length) preset = args[i + 1];
             if (args[i] == "--go") autoStart = true;
+            if (args[i] == "--offscreen") offscreen = true;
         }
-        Application.Run(new MainForm(preset, autoStart));
+        Application.Run(new MainForm(preset, autoStart, offscreen));
     }
 }
 
@@ -60,13 +63,20 @@ public class MainForm : Form
     private Label speedLabel;
     private RichTextBox logBox;
     private ProgressPanel progress;
+    private ProgressPanel verifyBar;      // 第二条：合并/校验阶段
+    private Label verifyLabel;
+    private SpeedChart chart;             // 网络 vs 磁盘 的实时折线
+    private long diskBytes;               // 真正写进磁盘的字节
+    private double netSmooth;             // 平滑后的当前速度（瞬时值抖到 0 太难看）
+    private string outPath_ = "";         // 当前这次下载的落盘路径
+    private int phase;                    // 0=空闲 1=下载 2=校验
 
     private volatile bool running, canceling;
     /// 正在跑的请求：点「停止」时直接 Abort，才能立刻中断卡住的 Read
     private readonly List<HttpWebRequest> activeRequests = new List<HttpWebRequest>();
     private Image banner;
     private const int BannerH = 138;
-    public const string AppVersion = "2.8.1";
+    public const string AppVersion = "2.9";
     private TextBox saveDirBox;
     private GlassButton browseBtn;
     private GlassButton updateBtn;
@@ -82,15 +92,17 @@ public class MainForm : Form
     private int threadCount;
     private Thread reporter;
 
-    public MainForm(string preset) : this(preset, false) { }
+    public MainForm(string preset) : this(preset, false, false) { }
 
-    public MainForm(string preset, bool autoStart)
+    public MainForm(string preset, bool autoStart, bool offscreen = false)
     {
         Text = "妄想天使 · 多线程下载器";
         BackColor = Bg;
         ForeColor = TextMain;
-        ClientSize = new Size(540, 648);
-        StartPosition = FormStartPosition.CenterScreen;
+        ClientSize = new Size(540, 740);
+        StartPosition = offscreen ? FormStartPosition.Manual : FormStartPosition.CenterScreen;
+        if (offscreen) Location = new Point(-4000, -4000);   // 截图/自动化用，不打扰正在远控的人
+
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         DoubleBuffered = true;
@@ -271,6 +283,23 @@ public class MainForm : Form
         Controls.Add(progress);
         y += 26;
 
+        // ── 第二条：合并/校验阶段（Steam 那种两条进度）──
+        verifyLabel = new Label();
+        verifyLabel.Text = "校验：等待下载完成";
+        verifyLabel.ForeColor = TextDim;
+        verifyLabel.AutoSize = true;
+        verifyLabel.Font = new Font("Microsoft YaHei UI", 8f);
+        verifyLabel.Location = new Point(pad, y);
+        Controls.Add(verifyLabel);
+        y += 19;
+
+        verifyBar = new ProgressPanel();
+        verifyBar.Location = new Point(pad, y);
+        verifyBar.Size = new Size(ClientSize.Width - pad * 2, 10);
+        verifyBar.Value = 0;
+        Controls.Add(verifyBar);
+        y += 18;
+
         statusLabel = new Label();
         statusLabel.Text = "等待开始";
         statusLabel.ForeColor = TextDim;
@@ -286,6 +315,13 @@ public class MainForm : Form
         speedLabel.TextAlign = ContentAlignment.TopRight;
         Controls.Add(speedLabel);
         y += 26;
+
+        // ── 实时折线图：网络下载速度 / 磁盘写入速度（Steam 首页那条曲线的意思）──
+        chart = new SpeedChart();
+        chart.Location = new Point(pad, y);
+        chart.Size = new Size(ClientSize.Width - pad * 2, 56);
+        Controls.Add(chart);
+        y += 62;
 
         logBox = new RichTextBox();
         logBox.Location = new Point(pad, y);
@@ -662,8 +698,20 @@ public class MainForm : Form
     private void SetProgress(int permille)
     {
         if (InvokeRequired) { BeginInvoke(new Action<int>(SetProgress), permille); return; }
+        if (permille < 0) permille = 0;
+        if (permille > 1000) permille = 1000;
         progress.Value = permille;
         progress.Invalidate();
+    }
+
+    private void SetVerify(int permille, string text)
+    {
+        if (InvokeRequired) { BeginInvoke(new Action<int, string>(SetVerify), permille, text); return; }
+        if (permille < 0) permille = 0;
+        if (permille > 1000) permille = 1000;
+        verifyBar.Value = permille;
+        verifyBar.Invalidate();
+        verifyLabel.Text = text;
     }
 
     private void OnStartClicked()
@@ -785,6 +833,7 @@ public class MainForm : Form
             if (File.Exists(outPath))
                 outPath = Path.Combine(dir, Path.GetFileNameWithoutExtension(name) + "-" +
                     DateTime.Now.ToString("HHmmss") + Path.GetExtension(name));
+            outPath_ = outPath;
             Log("保存到：" + outPath);
 
             using (FileStream fs = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.Read))
@@ -792,6 +841,9 @@ public class MainForm : Form
 
             partDone = new long[threadCount];
             startedAt = DateTime.Now;
+            Interlocked.Exchange(ref diskBytes, 0);
+            phase = 1;
+            SetVerify(0, "校验：等下载完成（下完会读一遍文件核对）");
             reporter = new Thread(ReporterLoop);
             reporter.IsBackground = true;
             reporter.Start();
@@ -831,23 +883,65 @@ public class MainForm : Form
             foreach (Thread th in list) th.Join();
 
             running = false;
-            if (canceling) { SetStatus("已停止（文件不完整）", Color.Orange); SetSpeed(""); Log("[!] 已取消"); return; }
+            if (canceling) { phase = 0; SetStatus("已停止（文件不完整）", Color.Orange); SetSpeed(""); Log("[!] 已取消"); return; }
             if (err != null) throw new Exception(err);
 
             double secs = Math.Max(0.1, (DateTime.Now - startedAt).TotalSeconds);
-            Log("✅ 完成：" + outPath);
+            Log("✅ 下载完成：" + outPath);
             Log("耗时 " + secs.ToString("0.0") + " 秒，平均 " + Human((long)(total / secs)) + "/s");
-            // 收尾（不是合并，这个下载器是直接把分块写进同一个文件）：
-            // 核对磁盘上的真实大小，再把进度钉在 100%，别停在 99.9%
+            SetProgress(1000);
+
+            // ── 第二阶段：校验（Steam 那条第二条进度）──
+            // 说明：这个下载器是分块各自定位写同一个文件，没有「把小碎片拼起来」的合并步骤，
+            // 所以要给第二条进度条找一件真正有意义的活：把文件整份读回来算 MD5 并对大小。
+            phase = 2;
+            SetVerify(0, "校验：读取文件核对完整性…");
+            SetStatus("校验中…", Color.FromArgb(200, 180, 230));
+            string md5Hex = "";
             try
             {
-                long realLen;
-                using (FileStream fs2 = new FileStream(outPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                    realLen = fs2.Length;
-                if (realLen == total) Log("收尾校验：文件大小 " + Human(realLen) + " ✓");
-                else Log("[!] 收尾校验：磁盘上 " + realLen + " 字节，应该是 " + total + " 字节");
+                using (FileStream vs = new FileStream(outPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 20))
+                using (MD5 md = MD5.Create())
+                {
+                    byte[] vbuf = new byte[1 << 20];
+                    long read = 0;
+                    int n, lastP = -1;
+                    while ((n = vs.Read(vbuf, 0, vbuf.Length)) > 0)
+                    {
+                        if (canceling) break;
+                        md.TransformBlock(vbuf, 0, n, null, 0);
+                        read += n;
+                        int p = total > 0 ? (int)(read * 1000 / total) : 1000;
+                        if (p > 1000) p = 1000;
+                        if (p != lastP)
+                        {
+                            lastP = p;
+                            SetVerify(p, "校验：" + (p / 10.0).ToString("0.0") + "%  ·  " + Human(read) + " / " + Human(total));
+                        }
+                    }
+                    md.TransformFinalBlock(new byte[0], 0, 0);
+                    md5Hex = BitConverter.ToString(md.Hash).Replace("-", "").ToLowerInvariant();
+                    SetVerify(1000, "校验完成 · MD5 " + (md5Hex.Length >= 16 ? md5Hex.Substring(0, 16) + "…" : md5Hex));
+                }
+                Log("校验：MD5 " + md5Hex);
+                try
+                {
+                    long realLen;
+                    using (FileStream fs2 = new FileStream(outPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                        realLen = fs2.Length;
+                    Log(realLen == total
+                        ? "校验：大小 " + Human(realLen) + " ✓"
+                        : "[!] 校验：磁盘上 " + realLen + " 字节，应该是 " + total + " 字节");
+                }
+                catch { }
             }
-            catch (Exception ex) { Log("[!] 收尾校验失败：" + ex.Message); }
+            catch (Exception ex)
+            {
+                SetVerify(0, "校验跳过：" + ex.Message);
+                Log("[!] 校验失败：" + ex.Message);
+            }
+            finally { phase = 0; }
+
             SetProgress(1000);
             SetStatus("✅ 完成  100.0%", Color.FromArgb(123, 224, 138));
             SetSpeed("");
@@ -884,19 +978,62 @@ public class MainForm : Form
 
     private void ReporterLoop()
     {
+        long lastNet = 0, lastDisk = 0;
+        DateTime lastAt = DateTime.Now;
         while (running)
         {
             long done = Interlocked.Read(ref gotTotal);
-            if (total > 0 && done > total) done = total;      // 兜底：绝不显示超过 100%
-            int permille = total > 0 ? (int)(done * 1000 / total) : 0;
-            if (permille < 0) permille = 0;
-            if (permille > 1000) permille = 1000;
-            double secs = Math.Max(0.1, (DateTime.Now - startedAt).TotalSeconds);
-            SetProgress(permille);
-            SetStatus(Human(done) + " / " + Human(total) + "   " + (permille / 10.0).ToString("0.0") + "%");
-            SetSpeed(Human((long)(done / secs)) + "/s");
+            long disk = Interlocked.Read(ref diskBytes);
+            DateTime now = DateTime.Now;
+            double dt = Math.Max(0.05, (now - lastAt).TotalSeconds);
+            double netBps = (done - lastNet) / dt;
+            double diskBps = (disk - lastDisk) / dt;
+            if (netBps < 0) netBps = 0;
+            if (diskBps < 0) diskBps = 0;
+            lastNet = done;
+            lastDisk = disk;
+            lastAt = now;
+
+            if (phase == 1)
+            {
+                long shown = total > 0 ? Math.Min(done, total) : done;
+                int permille = total > 0 ? (int)(shown * 1000 / total) : 0;
+                if (permille < 0) permille = 0;
+                if (permille > 1000) permille = 1000;
+                double secs = Math.Max(0.1, (DateTime.Now - startedAt).TotalSeconds);
+                SetProgress(permille);
+                SetStatus(Human(shown) + " / " + Human(total) + "   " + (permille / 10.0).ToString("0.0") + "%");
+                SetSpeed("当前 " + Human((long)netSmooth) + "/s · 平均 " + Human((long)(done / secs)) + "/s");
+            }
+            netSmooth = netSmooth * 0.55 + netBps * 0.45;
+            if (chart != null) chart.Push(netSmooth, FreeGB(), "");
             Thread.Sleep(300);
         }
+    }
+
+    /// 目标盘的剩余空间（GB），给折线图第二条线用
+    private double FreeGB()
+    {
+        try
+        {
+            string dir = Path.GetDirectoryName(outPath_ ?? "");
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) dir = DefaultSaveDir();
+            DriveInfo di = new DriveInfo(Path.GetPathRoot(dir));
+            return di.AvailableFreeSpace / 1073741824.0;
+        }
+        catch { return 0; }
+    }
+    /// 折线图右上角那行小字：磁盘剩余空间（Steam 也会顺带显示）
+    private string PhaseNote()
+    {
+        try
+        {
+            string dir = Path.GetDirectoryName(outPath_ ?? "");
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) dir = DefaultSaveDir();
+            DriveInfo di = new DriveInfo(Path.GetPathRoot(dir));
+            return "磁盘剩余 " + Human(di.AvailableFreeSpace);
+        }
+        catch { return ""; }
     }
 
     private long gotTotal;
@@ -1250,6 +1387,7 @@ public class MainForm : Form
                         fs.Write(buf, 0, k);
                         pos += k;
                         AddGot(k);
+                        Interlocked.Add(ref diskBytes, k);
                     }
                 }
             }
@@ -1485,5 +1623,144 @@ public class GlassButton : Control
         p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
         p.CloseFigure();
         return p;
+    }
+}
+
+/// 实时折线图：网络下载速度（紫）+ 磁盘剩余空间（粉），跟 Steam 下载页那条曲线一个意思
+public class SpeedChart : Control
+{
+    private const int CAP = 100;                 // 100 个样本 × 300ms ≈ 30 秒
+    private readonly double[] net = new double[CAP];      // B/s
+    private readonly double[] free = new double[CAP];     // GB，磁盘剩余
+    private int count;
+    private int head;
+    private string note = "";
+
+    public SpeedChart()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint
+               | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        BackColor = Color.FromArgb(20, 13, 30);
+        Font = new Font("Microsoft YaHei UI", 7.5f);
+    }
+
+    public void Push(double netBps, double freeGB, string noteText)
+    {
+        if (InvokeRequired) { BeginInvoke(new Action<double, double, string>(Push), netBps, freeGB, noteText); return; }
+        net[head] = netBps;
+        free[head] = freeGB;
+        note = noteText ?? "";
+        head = (head + 1) % CAP;
+        if (count < CAP) count++;
+        Invalidate();
+    }
+
+    private int Idx(int i) { return (head - count + i + CAP * 2) % CAP; }
+
+    private double LastAvg(double[] data, int n)
+    {
+        if (count <= 0) return 0;
+        int k = Math.Min(n, count);
+        double sum = 0;
+        for (int i = 0; i < k; i++) sum += data[Idx(count - k + i)];
+        return sum / k;
+    }
+
+    private static GraphicsPath RoundRect(Rectangle r, int radius)
+    {
+        GraphicsPath p = new GraphicsPath();
+        int d = Math.Max(2, radius * 2);
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d - 1, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d - 1, r.Bottom - d - 1, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d - 1, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+
+    private void DrawSeries(Graphics g, double[] data, double lo, double hi, Color line, Color fill, bool fillArea)
+    {
+        if (count < 2 || hi <= lo) return;
+        int left = 8, right = Width - 8, top = 16, bottom = Height - 6;
+        if (right <= left || bottom <= top) return;
+        PointF[] pts = new PointF[count];
+        for (int i = 0; i < count; i++)
+        {
+            double v = Math.Max(lo, Math.Min(data[Idx(i)], hi));
+            float x = left + (right - left) * (float)i / (float)(count - 1);
+            float y = bottom - (bottom - top) * (float)((v - lo) / (hi - lo));
+            pts[i] = new PointF(x, y);
+        }
+        if (fillArea)
+        {
+            PointF[] poly = new PointF[count + 2];
+            Array.Copy(pts, poly, count);
+            poly[count] = new PointF(pts[count - 1].X, bottom);
+            poly[count + 1] = new PointF(pts[0].X, bottom);
+            using (SolidBrush b = new SolidBrush(fill)) g.FillPolygon(b, poly);
+        }
+        using (Pen p = new Pen(line, 1.6f)) g.DrawLines(p, pts);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
+        using (GraphicsPath p = RoundRect(r, 9))
+        using (SolidBrush bg = new SolidBrush(Color.FromArgb(26, 17, 40)))
+        {
+            g.FillPath(bg, p);
+            using (Pen edge = new Pen(Color.FromArgb(44, 30, 66))) g.DrawPath(edge, p);
+        }
+        using (Pen grid = new Pen(Color.FromArgb(36, 25, 54)))
+        {
+            for (int i = 1; i < 3; i++)
+            {
+                int yy = 16 + (Height - 22) * i / 3;
+                g.DrawLine(grid, 8, yy, Width - 8, yy);
+            }
+        }
+
+        // 网络速度：0 ~ 峰值
+        double netMax = 1;
+        for (int i = 0; i < count; i++) netMax = Math.Max(netMax, net[Idx(i)]);
+        netMax *= 1.1;
+
+        // 磁盘剩余：按观测到的最小/最大值画，波动小时给个 ±0.3 GB 的窗口，否则看着像一条直线
+        double fLo = double.MaxValue, fHi = double.MinValue;
+        for (int i = 0; i < count; i++)
+        {
+            double v = free[Idx(i)];
+            if (v <= 0) continue;
+            fLo = Math.Min(fLo, v);
+            fHi = Math.Max(fHi, v);
+        }
+        if (fLo > fHi) { fLo = 0; fHi = 1; }
+        double span = Math.Max(0.3, (fHi - fLo) * 1.6);
+        double mid = (fLo + fHi) / 2;
+        fLo = mid - span / 2;
+        fHi = mid + span / 2;
+
+        DrawSeries(g, net, 0, netMax, Color.FromArgb(124, 76, 200), Color.FromArgb(60, 124, 76, 200), true);
+        DrawSeries(g, free, fLo, fHi, Color.FromArgb(214, 92, 190), Color.FromArgb(40, 214, 92, 190), false);
+
+        double netNow = LastAvg(net, 4);
+        double freeNow = 0;
+        for (int i = count - 1; i >= 0 && i >= count - 10; i--) { double v = free[Idx(i)]; if (v > 0) { freeNow = v; break; } }
+        string legend = "网络 " + HumanStatic((long)netNow) + "/s   ·   磁盘剩余 " + freeNow.ToString("0.00") + " GB";
+        // note 不再拼进图例：磁盘剩余已经单独显示了，拼上去会重复两遍
+        using (SolidBrush tb = new SolidBrush(Color.FromArgb(200, 176, 158, 206)))
+            g.DrawString(legend, Font, tb, 8, 2);
+        using (SolidBrush pb = new SolidBrush(Color.FromArgb(120, 156, 134, 184)))
+            g.DrawString("峰值 " + HumanStatic((long)netMax) + "/s", Font, pb, Width - 78, 2);
+    }
+
+    private static string HumanStatic(long v)
+    {
+        if (v < 1024) return v + " B";
+        if (v < 1024L * 1024) return (v / 1024.0).ToString("0") + " KB";
+        if (v < 1024L * 1024 * 1024) return (v / 1048576.0).ToString("0.0") + " MB";
+        return (v / 1073741824.0).ToString("0.00") + " GB";
     }
 }
