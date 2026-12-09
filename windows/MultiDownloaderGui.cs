@@ -58,7 +58,7 @@ public class MainForm : Form
     private System.Windows.Forms.Timer probeTimer;
     private int probeSeq = 0;
     private ProbeInfo lastProbe = null;
-    private int sslMode = 0;   // 0=自动修复 1=严格校验 2=老系统兼容
+    private static volatile int sslMode = 0;   // 0=自动修复 1=严格校验 2=老系统兼容（static：进程级证书回调要读它）
     private Label statusLabel;
     private Label speedLabel;
     private RichTextBox logBox;
@@ -83,12 +83,11 @@ public class MainForm : Form
     private static readonly string SettingsDir =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "WxtsDownloader");
     private static readonly string SettingsFile = Path.Combine(SettingsDir, "settings.ini");
-    private long total, got;
+    private long total;
     private long chunkSize;
     private long nextChunk;
     private DateTime startedAt;
     private readonly object sync = new object();
-    private long[] partDone;
     private int threadCount;
     private Thread reporter;
 
@@ -364,6 +363,16 @@ public class MainForm : Form
                     return;
                 }
                 canceling = true;
+                // C-10：退出前跟「停止」一样把在途请求全部 Abort ——
+                // 否则卡在 Read 上的工作线程要等到超时（最长 60 秒）才醒过来
+                lock (activeRequests)
+                {
+                    foreach (HttpWebRequest r in activeRequests)
+                    {
+                        try { r.Abort(); } catch { }
+                    }
+                    activeRequests.Clear();
+                }
             }
         };
     }
@@ -453,6 +462,11 @@ public class MainForm : Form
         "https://42.236.89.247:22016"
     };
 
+    // C-01：上面这些「内置站点域名」是全程序唯一允许放行自签证书的范围
+    private static readonly List<string> PinnedHosts = new List<string>();
+    private static readonly object certLock = new object();
+    private static bool certPolicyInstalled;
+
     private void CheckUpdate(bool silent)
     {
         List<string> cands = new List<string>();
@@ -466,11 +480,13 @@ public class MainForm : Form
         Thread t = new Thread(delegate ()
         {
             string lastErr = null;
+            // C-01：不再一刀切关掉证书校验（旧代码每次查更新都把它整个覆盖成 return true，
+            // 连「严格校验」模式也被打穿）。装「内置站点放行、其余照验」的策略（幂等）。
+            InstallCertPolicy();
             foreach (string origin in cands)
             {
                 try
                 {
-                    ServicePointManager.ServerCertificateValidationCallback = delegate { return true; };
                     string json = HttpGetText(origin + "/api/tool-version");
                     string ver = JsonFind(json, "windows", "version");
                     string url = JsonFind(json, "windows", "url");
@@ -505,6 +521,23 @@ public class MainForm : Form
         }
         catch { return; }
         if (r != DialogResult.Yes) return;
+        // C-01：更新包地址来自（可能被劫持的）网络响应，不能拿到就执行：
+        // 必须是 https 且域名在可信名单内，否则宁可不下。
+        try
+        {
+            Uri uu = new Uri(url);
+            if (uu.Scheme != Uri.UriSchemeHttps || !PinnedHosts.Contains(uu.Host))
+            {
+                SetStatus("已取消更新：更新地址不在可信站点名单内", Color.FromArgb(255, 150, 150));
+                Log("[!] 已取消更新：更新地址必须是 https 且属于可信站点，本次为 " + Shorten(url, 60));
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            SetStatus("已取消更新：" + ex.Message, Color.FromArgb(255, 150, 150));
+            return;
+        }
         try
         {
             string cur = Application.ExecutablePath;
@@ -676,7 +709,15 @@ public class MainForm : Form
 
     private void Log(string s)
     {
-        if (InvokeRequired) { BeginInvoke(new Action<string>(Log), s); return; }
+        if (IsDisposed) return;
+        if (InvokeRequired)
+        {
+            if (!IsHandleCreated) return;
+            try { BeginInvoke(new Action<string>(Log), s); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
         logBox.AppendText(s + "\n");
         logBox.SelectionStart = logBox.TextLength;
         logBox.ScrollToCaret();
@@ -684,20 +725,44 @@ public class MainForm : Form
 
     private void SetStatus(string s, Color? c = null)
     {
-        if (InvokeRequired) { BeginInvoke(new Action<string, Color?>(SetStatus), s, c); return; }
+        if (IsDisposed) return;
+        if (InvokeRequired)
+        {
+            if (!IsHandleCreated) return;
+            try { BeginInvoke(new Action<string, Color?>(SetStatus), s, c); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
         statusLabel.Text = s;
         statusLabel.ForeColor = c ?? TextDim;
     }
 
     private void SetSpeed(string s)
     {
-        if (InvokeRequired) { BeginInvoke(new Action<string>(SetSpeed), s); return; }
+        if (IsDisposed) return;
+        if (InvokeRequired)
+        {
+            if (!IsHandleCreated) return;
+            try { BeginInvoke(new Action<string>(SetSpeed), s); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
         speedLabel.Text = s;
     }
 
     private void SetProgress(int permille)
     {
-        if (InvokeRequired) { BeginInvoke(new Action<int>(SetProgress), permille); return; }
+        if (IsDisposed) return;
+        if (InvokeRequired)
+        {
+            if (!IsHandleCreated) return;
+            try { BeginInvoke(new Action<int>(SetProgress), permille); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
         if (permille < 0) permille = 0;
         if (permille > 1000) permille = 1000;
         progress.Value = permille;
@@ -706,7 +771,15 @@ public class MainForm : Form
 
     private void SetVerify(int permille, string text)
     {
-        if (InvokeRequired) { BeginInvoke(new Action<int, string>(SetVerify), permille, text); return; }
+        if (IsDisposed) return;
+        if (InvokeRequired)
+        {
+            if (!IsHandleCreated) return;
+            try { BeginInvoke(new Action<int, string>(SetVerify), permille, text); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
         if (permille < 0) permille = 0;
         if (permille > 1000) permille = 1000;
         verifyBar.Value = permille;
@@ -764,10 +837,16 @@ public class MainForm : Form
             // 不管界面上选了多少条线程，真正同时在跑的只有 2 条 —— 这就是慢成几百 KB/s 的元凶。
             // 必须按连接数把这个上限抬起来，多线程才真的多线程。
             TuneDownloader(threadCount);
+            // C-04：先把多行输入拆成单个链接再探测 —— 以前直接 Probe(带换行的整段文本)，
+            // WebRequest.Create 会抛 UriFormatException，多镜像模式根本走不到这后面
+            List<string> urls = SplitUrls(url);
+            if (urls.Count == 0) urls.Add(url);
+            url = urls[0];      // 主链接：探测、文件名、镜像判定都以它为准
             long size;
             try { size = Probe(url); }
             catch (WebException we)
             {
+                if (we.Response != null) we.Response.Close();   // C-07：错误响应也要关，别漏连接
                 if (we.Status == WebExceptionStatus.TrustFailure || we.Status == WebExceptionStatus.SecureChannelFailure)
                 {
                     Log("[!] SSL/TLS 握手失败，已自动切到兼容模式重试");
@@ -789,22 +868,19 @@ public class MainForm : Form
             }
             if (size <= 0) throw new Exception("拿不到文件大小（链接可能无效或已过期）");
             total = size;
-            lock (sync) got = 0;
             // 关键：每次开始下载都要把「已下字节」清零。
             // 以前只清了 got，没清 gotTotal（进度条读的是它），
             // 于是第二次下载会在上一次的基数上继续累加，进度冲到 170% 还不结束。
             Interlocked.Exchange(ref gotTotal, 0);
 
             // ── 多源：输入框里贴多行链接就当作同一文件的镜像 ──
-            List<string> urls = SplitUrls(url);
-            if (urls.Count == 0) urls.Add(url);
             List<SourceState> alive = new List<SourceState>();
             foreach (string u in urls)
             {
                 if (u == url) { alive.Add(new SourceState { Url = u }); continue; }
                 try
                 {
-                    long s2 = Probe(u);
+                    long s2 = Probe(u, false);   // C-09：镜像探测不捕获文件名，免得覆盖主链接的结果
                     if (s2 == size) alive.Add(new SourceState { Url = u });
                     else Log("[!] 源大小不一致，已忽略：" + Shorten(u, 50) + "（" + Human(s2) + " ≠ " + Human(size) + "）");
                 }
@@ -836,12 +912,19 @@ public class MainForm : Form
             outPath_ = outPath;
             Log("保存到：" + outPath);
 
+            // C-11：先看盘够不够再预分配 —— 不够就直接失败，不留半个文件在盘上
+            long freeBytes = -1;
+            try { freeBytes = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(outPath))).AvailableFreeSpace; }
+            catch { }   // 网络路径/拿不到盘符就跳过预检
+            if (freeBytes >= 0 && freeBytes < total + 64L * 1024 * 1024)
+                throw new Exception("磁盘空间不够：需要约 " + Human(total) + "，目标盘只剩 " + Human(freeBytes));
+
             using (FileStream fs = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.Read))
                 fs.SetLength(total);
 
-            partDone = new long[threadCount];
             startedAt = DateTime.Now;
             Interlocked.Exchange(ref diskBytes, 0);
+            netSmooth = 0;   // C-13：速度平滑值也要随新会话清零
             phase = 1;
             SetVerify(0, "校验：等下载完成（下完会读一遍文件核对）");
             reporter = new Thread(ReporterLoop);
@@ -859,6 +942,10 @@ public class MainForm : Form
 
             List<Thread> list = new List<Thread>();
             string err = null;
+            // C-05：块重试用尽被丢掉时记下块号，Join 后统一串行补测。
+            // 以前直接扔掉 → 预分配的文件里留下全零洞，还跳过校验，
+            // 磁盘上留一个「大小对、内容坏」的假完整文件。
+            List<long> failedChunks = new List<long>();
             for (int i = 0; i < threadCount; i++)
             {
                 Thread th = new Thread(delegate ()
@@ -871,7 +958,8 @@ public class MainForm : Form
                             long cs = idx * chunkSize;
                             if (cs >= total) break;
                             long ce = Math.Min(total - 1, cs + chunkSize - 1);
-                            DownloadChunk(outPath, cs, ce);
+                            try { DownloadChunk(outPath, cs, ce); }
+                            catch (Exception) { lock (sync) failedChunks.Add(idx); }
                         }
                     }
                     catch (Exception ex) { if (err == null) err = ex.Message; }
@@ -882,9 +970,33 @@ public class MainForm : Form
             }
             foreach (Thread th in list) th.Join();
 
-            running = false;
+            // C-05：没啃下来的块串行补一遍（每块小预算 3 次尝试，从断点续传）
+            if (!canceling && failedChunks.Count > 0)
+            {
+                failedChunks.Sort();
+                Log("[!] 有 " + failedChunks.Count + " 块下载失败，正在串行重试…");
+                List<long> still = new List<long>();
+                foreach (long idx in failedChunks)
+                {
+                    if (canceling) break;
+                    long cs = idx * chunkSize;
+                    long ce = Math.Min(total - 1, cs + chunkSize - 1);
+                    try { DownloadChunk(outPath, cs, ce, 3); }
+                    catch (Exception ex) { still.Add(idx); if (err == null) err = ex.Message; }
+                }
+                failedChunks = still;
+            }
+
             if (canceling) { phase = 0; SetStatus("已停止（文件不完整）", Color.Orange); SetSpeed(""); Log("[!] 已取消"); return; }
-            if (err != null) throw new Exception(err);
+            if (failedChunks.Count > 0 || err != null)
+            {
+                // 抛之前先把文件隔离成 .part：文件按 total 预分配过，缺块的洞全是 0，
+                // 不改名的话大小跟原文件一模一样，看着就是「下完了」。
+                QuarantineIncomplete(outPath);
+                if (failedChunks.Count > 0)
+                    throw new Exception((err != null ? err + "；" : "") + "重试后仍有 " + failedChunks.Count + " 个分块失败，文件不完整");
+                throw new Exception(err);
+            }
 
             double secs = Math.Max(0.1, (DateTime.Now - startedAt).TotalSeconds);
             Log("✅ 下载完成：" + outPath);
@@ -919,11 +1031,18 @@ public class MainForm : Form
                             SetVerify(p, "校验：" + (p / 10.0).ToString("0.0") + "%  ·  " + Human(read) + " / " + Human(total));
                         }
                     }
-                    md.TransformFinalBlock(new byte[0], 0, 0);
-                    md5Hex = BitConverter.ToString(md.Hash).Replace("-", "").ToLowerInvariant();
-                    SetVerify(1000, "校验完成 · MD5 " + (md5Hex.Length >= 16 ? md5Hex.Substring(0, 16) + "…" : md5Hex));
+                    if (canceling)
+                    {
+                        SetVerify(0, "校验：已取消（文件本体已下完，未核对）");
+                    }
+                    else
+                    {
+                        md.TransformFinalBlock(new byte[0], 0, 0);
+                        md5Hex = BitConverter.ToString(md.Hash).Replace("-", "").ToLowerInvariant();
+                        SetVerify(1000, "校验完成 · MD5 " + (md5Hex.Length >= 16 ? md5Hex.Substring(0, 16) + "…" : md5Hex));
+                    }
                 }
-                Log("校验：MD5 " + md5Hex);
+                if (md5Hex.Length > 0) Log("校验：MD5 " + md5Hex);
                 try
                 {
                     long realLen;
@@ -941,6 +1060,9 @@ public class MainForm : Form
                 Log("[!] 校验失败：" + ex.Message);
             }
             finally { phase = 0; }
+
+            // C-03：校验阶段同样能被「停止」打断，这时别再显示「✅ 完成」
+            if (canceling) { SetStatus("已停止（校验已取消）", Color.Orange); SetSpeed(""); Log("[!] 已取消（校验阶段）"); return; }
 
             SetProgress(1000);
             SetStatus("✅ 完成  100.0%", Color.FromArgb(123, 224, 138));
@@ -1006,7 +1128,7 @@ public class MainForm : Form
                 SetSpeed("当前 " + Human((long)netSmooth) + "/s · 平均 " + Human((long)(done / secs)) + "/s");
             }
             netSmooth = netSmooth * 0.55 + netBps * 0.45;
-            if (chart != null) chart.Push(netSmooth, FreeGB(), "");
+            if (chart != null) chart.Push(netSmooth, FreeGB());
             Thread.Sleep(300);
         }
     }
@@ -1023,24 +1145,10 @@ public class MainForm : Form
         }
         catch { return 0; }
     }
-    /// 折线图右上角那行小字：磁盘剩余空间（Steam 也会顺带显示）
-    private string PhaseNote()
-    {
-        try
-        {
-            string dir = Path.GetDirectoryName(outPath_ ?? "");
-            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) dir = DefaultSaveDir();
-            DriveInfo di = new DriveInfo(Path.GetPathRoot(dir));
-            return "磁盘剩余 " + Human(di.AvailableFreeSpace);
-        }
-        catch { return ""; }
-    }
-
     private long gotTotal;
     private void AddGot(long n)
     {
         Interlocked.Add(ref gotTotal, n);
-        lock (sync) got += n;
     }
 
     // ---------------- 下载前检测 + 线程建议 ----------------
@@ -1121,6 +1229,8 @@ public class MainForm : Form
         }
         catch (Exception ex)
         {
+            WebException wex = ex as WebException;
+            if (wex != null && wex.Response != null) wex.Response.Close();   // C-07：错误响应也要关，别漏连接
             pi.Error = ex.Message;
         }
         return pi;
@@ -1159,7 +1269,7 @@ public class MainForm : Form
         probeLabel.ForeColor = Color.FromArgb(200, 180, 230);
         probeLabel.Text = "正在检测这个链接…";
         ApplyNetworkMode();
-        try { ServicePointManager.DefaultConnectionLimit = Math.Max(64, 256); } catch { }
+        // C-16：连接上限统一由 TuneDownloader / MakeRequest 的 ServicePoint 去抬，这里不再单独写
         Thread t = new Thread(delegate ()
         {
             ProbeInfo pi = ProbeDetailed(url);
@@ -1240,9 +1350,34 @@ public class MainForm : Form
         if (threadBox.SelectedIndex != best) threadBox.SelectedIndex = best;
     }
 
-    private static void EnableInsecure()
+    /// C-01：进程级证书校验策略，只装一次（幂等）。
+    /// 以前是一刀切 return true —— 连「严格校验」模式都形同虚设，而更新包又是拿来就执行，
+    /// 中间人可以随意换包。现在默认按系统规则校验，只对「内置站点域名」（自签隧道）放行；
+    /// 「严格校验」模式连内置站点也不放行。
+    private static void InstallCertPolicy()
     {
-        ServicePointManager.ServerCertificateValidationCallback = delegate { return true; };
+        if (certPolicyInstalled) return;
+        lock (certLock)
+        {
+            if (certPolicyInstalled) return;
+            foreach (string o in SITE_ORIGINS)
+            {
+                try { PinnedHosts.Add(new Uri(o).Host); } catch { }
+            }
+            ServicePointManager.ServerCertificateValidationCallback =
+                delegate(object sender,
+                         System.Security.Cryptography.X509Certificates.X509Certificate certificate,
+                         System.Security.Cryptography.X509Certificates.X509Chain chain,
+                         System.Net.Security.SslPolicyErrors sslPolicyErrors)
+                {
+                    if (sslMode == 1) return sslPolicyErrors == System.Net.Security.SslPolicyErrors.None;   // 严格校验：永不放行
+                    WebRequest wr = sender as WebRequest;
+                    if (wr != null && wr.RequestUri != null && PinnedHosts.Contains(wr.RequestUri.Host))
+                        return true;   // 内置站点的自签隧道
+                    return sslPolicyErrors == System.Net.Security.SslPolicyErrors.None;
+                };
+            certPolicyInstalled = true;
+        }
     }
 
     /// 下载专用的全局调优：关掉 Expect:100-continue（每段请求省一个往返）、
@@ -1256,17 +1391,18 @@ public class MainForm : Form
 
     // 「未能创建 SSL/TLS 安全通道」的根因：用 csc 编出来的 .NET 4.0 程序默认协议是 SSL3/TLS1.0，
     // 而 Windows 11 早就把它们关了；再加上隧道是自签证书，链也验不过。所以这里直接把协议栈
-    // 钉到 TLS1.2（有 1.3 就用 1.3），并按模式决定要不要校验证书。
-    private static void EnableCompatibleTls(bool ignoreCert)
+    // 钉到 TLS1.2（有 1.3 就用 1.3），并装上「仅内置站点放行自签」的校验策略。
+    // C-16：所有 ServicePointManager 的写入都收在 InstallCertPolicy / 本函数 / TuneDownloader 里。
+    private static void EnableCompatibleTls(bool legacy)
     {
-        try
-        {
-            int protocols = 3072 | 768 | 192;   // Tls12 | Tls11 | Tls
-            protocols |= 12288;                 // Tls13：老编译器没有这个枚举名，用数字绕开编译期依赖
-            ServicePointManager.SecurityProtocol = (SecurityProtocolType)protocols;
-        }
-        catch { }
-        if (ignoreCert) EnableInsecure();
+        // 协议分两步配：先钉死 Tls12（哪个运行时都认），再单独试 Tls13 ——
+        // 一次性 OR 成一串，老运行时对不认识的组合可能整体失败，一条都配不上。
+        int protocols = 3072 | 768 | 192;          // Tls12 | Tls11 | Tls
+        if (legacy) protocols |= 48;               // SSL3：老系统/老代理留条路
+        try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)protocols; }
+        catch { try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { } }
+        try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)12288; } catch { }   // Tls13：数字绕开编译期依赖
+        InstallCertPolicy();
     }
 
     private static bool IsSslError(Exception ex)
@@ -1291,28 +1427,12 @@ public class MainForm : Form
         return "SSL：自动修复（推荐）▾";
     }
 
-    /// 0=自动修复（TLS1.2 + 忽略证书） 1=严格校验 2=老系统兼容
+    /// 0=自动修复（TLS1.2 + 自签放行仅限内置站点） 1=严格校验（证书全按系统规则） 2=老系统兼容（多带 SSL3）
     private void ApplyNetworkMode()
     {
-        int mode = sslMode;
-        if (mode == 1)
-        {
-            EnableCompatibleTls(false);
-        }
-        else if (mode == 2)
-        {
-            try
-            {
-                // 加上 SSL3(48) 和 TLS1.1(768)，给老系统/老代理留条路
-                ServicePointManager.SecurityProtocol = (SecurityProtocolType)(3072 | 768 | 192 | 48);
-            }
-            catch { }
-            EnableInsecure();
-        }
-        else
-        {
-            EnableCompatibleTls(true);
-        }
+        if (sslMode == 1) EnableCompatibleTls(false);      // 严格校验：装了策略也会因 sslMode==1 全按系统规则
+        else if (sslMode == 2) EnableCompatibleTls(true);  // 老系统兼容：额外带上 SSL3
+        else EnableCompatibleTls(false);                    // 自动修复（默认）
     }
 
     private static HttpWebRequest MakeRequest(string url, long start, long end)
@@ -1332,7 +1452,13 @@ public class MainForm : Form
 
     private static long Probe(string url)
     {
-        probeFileName = null;
+        return Probe(url, true);
+    }
+
+    /// captureName=false 给镜像探测用：镜像的 Content-Disposition 不许覆盖主链接定下的文件名
+    private static long Probe(string url, bool captureName)
+    {
+        if (captureName) probeFileName = null;
         HttpWebRequest req = MakeRequest(url, 0, 0);
         try
         {
@@ -1340,7 +1466,7 @@ public class MainForm : Form
             {
                 // 压缩包内单文件的直链形如 /dz/<token>?name=...&entry=...，
                 // URL 里没有文件名，只能从 Content-Disposition 拿（服务端已经带了 filename*）。
-                probeFileName = NameFromDisposition(resp.Headers["Content-Disposition"]);
+                if (captureName) probeFileName = NameFromDisposition(resp.Headers["Content-Disposition"]);
                 if (resp.StatusCode == HttpStatusCode.PartialContent)
                 {
                     string cr = resp.Headers["Content-Range"];
@@ -1352,15 +1478,41 @@ public class MainForm : Form
         }
         catch (WebException we)
         {
+            int code = 0;
             HttpWebResponse r = we.Response as HttpWebResponse;
-            if (r != null && ((int)r.StatusCode == 401 || (int)r.StatusCode == 403))
-                throw new Exception("服务器拒绝访问（HTTP " + (int)r.StatusCode + "）。链接可能过期，回网站重新点「多线程」复制。");
+            if (r != null) code = (int)r.StatusCode;
+            if (we.Response != null) we.Response.Close();   // C-07：错误响应同样要关，别漏连接
+            if (code == 401 || code == 403)
+                throw new Exception("服务器拒绝访问（HTTP " + code + "）。链接可能过期，回网站重新点「多线程」复制。");
             throw;
         }
     }
 
+    /// "bytes 100-999/2000" → 100；不是这个形状返回 -1
+    private static long ParseContentRangeStart(string cr)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(cr)) return -1;
+            string s = cr.Trim();
+            if (s.StartsWith("bytes", StringComparison.OrdinalIgnoreCase)) s = s.Substring(5).Trim();
+            int dash = s.IndexOf('-');
+            if (dash <= 0) return -1;
+            long v;
+            if (long.TryParse(s.Substring(0, dash).Trim(), out v)) return v;
+        }
+        catch { }
+        return -1;
+    }
+
     /// 下一块从断点续传；多源模式下每次尝试都挑一个还活着的源
     private void DownloadChunk(string path, long start, long end)
+    {
+        DownloadChunk(path, start, end, 8);
+    }
+
+    /// maxAttempts：正常阶段沿用原来的 8 次；C-05 的兜底串行重试用小预算 3 次
+    private void DownloadChunk(string path, long start, long end, int maxAttempts)
     {
         long pos = start;
         int attempt = 0;
@@ -1374,30 +1526,42 @@ public class MainForm : Form
                 req = MakeRequest(u, pos, end);
                 lock (activeRequests) activeRequests.Add(req);
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-                using (Stream s = resp.GetResponseStream())
-                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Write,
-                         FileShare.ReadWrite, 1 << 16, FileOptions.RandomAccess))
                 {
-                    fs.Seek(pos, SeekOrigin.Begin);
-                    byte[] buf = new byte[256 * 1024];
-                    int k;
-                    while (pos <= end && (k = s.Read(buf, 0, (int)Math.Min(buf.Length, end - pos + 1))) > 0)
+                    // C-06：必须是 206，且（带 Content-Range 时）起点要等于请求的 pos。
+                    // 有的服务器/镜像无视 Range 直接 200 回全量 —— 以前照样从 pos 写起，
+                    // 等于把文件开头错位塞进去（静默损坏）。现在计一次源失败，喂给轮换绕开。
+                    if (resp.StatusCode != HttpStatusCode.PartialContent)
+                        throw new Exception("源未按 Range 返回 206（得到 HTTP " + (int)resp.StatusCode + "）");
+                    long crStart = ParseContentRangeStart(resp.Headers["Content-Range"]);
+                    if (crStart >= 0 && crStart != pos)
+                        throw new Exception("Content-Range 起点不符：请求 " + pos + "，得到 " + crStart);
+                    using (Stream s = resp.GetResponseStream())
+                    using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Write,
+                             FileShare.ReadWrite, 1 << 16, FileOptions.RandomAccess))
                     {
-                        if (canceling) return;
-                        fs.Write(buf, 0, k);
-                        pos += k;
-                        AddGot(k);
-                        Interlocked.Add(ref diskBytes, k);
+                        fs.Seek(pos, SeekOrigin.Begin);
+                        byte[] buf = new byte[256 * 1024];
+                        int k;
+                        while (pos <= end && (k = s.Read(buf, 0, (int)Math.Min(buf.Length, end - pos + 1))) > 0)
+                        {
+                            if (canceling) return;
+                            fs.Write(buf, 0, k);
+                            pos += k;
+                            AddGot(k);
+                            Interlocked.Add(ref diskBytes, k);
+                        }
                     }
                 }
             }
             catch (Exception ex)
             {
+                WebException wex = ex as WebException;
+                if (wex != null && wex.Response != null) wex.Response.Close();   // C-07：错误响应也要关，别漏连接
                 if (canceling) return;          // 用户点了停止：Abort 会抛异常，直接退出
                 if (src != null && Interlocked.Increment(ref src.Fails) == 3)
                     Log("[!] 源不稳定，暂时绕开：" + Shorten(src.Url, 60));
                 if (IsSslError(ex)) EnableCompatibleTls(true);
-                if (++attempt > 8) throw;
+                if (++attempt > maxAttempts) throw;
                 Thread.Sleep(250 * Math.Min(attempt, 4));
             }
             finally
@@ -1410,7 +1574,23 @@ public class MainForm : Form
         }
     }
 
-    private static int k_limit(byte[] buf) { return buf.Length; }
+    /// 下载没成功时把落盘文件隔离成 .part：文件按 total 预分配过，缺块的洞全是 0，
+    /// 不改名的话大小跟原文件一模一样，看着就是「下完了」。改名不成再删，都不成至少把话说清楚。
+    private void QuarantineIncomplete(string path)
+    {
+        try
+        {
+            string part = path + ".part";
+            try { if (File.Exists(part)) File.Delete(part); } catch { }
+            File.Move(path, part);
+            Log("[!] 不完整文件已改名：" + part);
+        }
+        catch (Exception ex)
+        {
+            try { File.Delete(path); Log("[!] 不完整文件无法改名（" + ex.Message + "），已删除：" + path); }
+            catch (Exception ex2) { Log("[!] 不完整文件无法改名也无法删除（" + ex2.Message + "），请手动处理：" + path); }
+        }
+    }
 
     // ---------------- 多源（借鉴 PCL 的「多下载源自动切换」思路） ----------------
     private class SourceState { public string Url; public int Fails; }
@@ -1457,7 +1637,9 @@ public class MainForm : Form
         {
             Uri u = new Uri(url);
             string name = Path.GetFileName(u.AbsolutePath);
-            if (!string.IsNullOrEmpty(name)) return Uri.UnescapeDataString(name);
+            // C-02：解码后必须再过一遍 SafeFileName —— URL 里的 %5C/%2F 解出来是路径分隔符，
+            // 不处理的话 "..%5C..%5Cx.exe" 能把文件写到保存目录之外
+            if (!string.IsNullOrEmpty(name)) return SafeFileName(Uri.UnescapeDataString(name));
         }
         catch { }
         return "download.bin";
@@ -1634,7 +1816,6 @@ public class SpeedChart : Control
     private readonly double[] free = new double[CAP];     // GB，磁盘剩余
     private int count;
     private int head;
-    private string note = "";
 
     public SpeedChart()
     {
@@ -1644,12 +1825,18 @@ public class SpeedChart : Control
         Font = new Font("Microsoft YaHei UI", 7.5f);
     }
 
-    public void Push(double netBps, double freeGB, string noteText)
+    public void Push(double netBps, double freeGB)
     {
-        if (InvokeRequired) { BeginInvoke(new Action<double, double, string>(Push), netBps, freeGB, noteText); return; }
+        if (InvokeRequired)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try { BeginInvoke(new Action<double, double>(Push), netBps, freeGB); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
         net[head] = netBps;
         free[head] = freeGB;
-        note = noteText ?? "";
         head = (head + 1) % CAP;
         if (count < CAP) count++;
         Invalidate();
@@ -1749,7 +1936,6 @@ public class SpeedChart : Control
         double freeNow = 0;
         for (int i = count - 1; i >= 0 && i >= count - 10; i--) { double v = free[Idx(i)]; if (v > 0) { freeNow = v; break; } }
         string legend = "网络 " + HumanStatic((long)netNow) + "/s   ·   磁盘剩余 " + freeNow.ToString("0.00") + " GB";
-        // note 不再拼进图例：磁盘剩余已经单独显示了，拼上去会重复两遍
         using (SolidBrush tb = new SolidBrush(Color.FromArgb(200, 176, 158, 206)))
             g.DrawString(legend, Font, tb, 8, 2);
         using (SolidBrush pb = new SolidBrush(Color.FromArgb(120, 156, 134, 184)))

@@ -11,10 +11,17 @@
 - 真实 IP：只有在「直连方是回环/内网」时才相信 X-Forwarded-For / X-Real-IP
   （本站走 SakuraFrp 隧道，frpc 在本机，所以 peer 是 127.0.0.1，XFF 才是真客户端）。
   直连方是公网 IP 时不采信 XFF，防止伪造头绕过黑名单。
-- 维护模式默认始终放行 127.0.0.1 / ::1，避免把自己锁在门外。
+  注意：SakuraFrp 是 L4 隧道，frpc 本身不追加任何 HTTP 头 —— 头里的值仍然可能
+  是客户端自己带进来的。所以 real_ip() 会额外返回「这个 IP 是否来自头」
+  （forwarded），凡是从头里拿到的 IP 一律不享受「本机」特权（见 is_whitelisted）。
+  要做到头完全可信，需要在隧道前面再加一层会追加 XFF 的 HTTP 反代，或启用
+  proxy protocol —— 应用层只能防「伪造头提权」，防不了「轮换头绕过频控」。
+- 维护模式默认始终放行**直连**的 127.0.0.1 / ::1（没有携带任何转发头），避免把自己锁在门外；
+  通过头声称为回环/内网的地址不放行。
 - 所有读写都过一把锁，SQLite 用 WAL，多个 Handler 线程并发没问题。
 """
 
+import contextlib
 import ipaddress
 import json
 import os
@@ -42,7 +49,7 @@ def init_db(data_dir):
     path = os.path.join(data_dir, "security.db")
     os.makedirs(data_dir, exist_ok=True)
     _DB["path"] = path
-    with _connect() as c:
+    with _db() as c:
         c.executescript(
             """
             CREATE TABLE IF NOT EXISTS access_log (
@@ -98,6 +105,18 @@ def _connect():
     return c
 
 
+@contextlib.contextmanager
+def _db():
+    """带关闭的连接：with sqlite3.connect(...) 只负责提交/回滚，不负责 close()，
+    连接句柄要等 GC 才释放；这里显式关掉。"""
+    c = _connect()
+    try:
+        with c:
+            yield c
+    finally:
+        c.close()
+
+
 # ---------------------------------------------------------------- 系统配置
 def conf():
     now = time.time()
@@ -105,7 +124,7 @@ def conf():
         if _CONF_CACHE["data"] is None or now - _CONF_CACHE["at"] > _CONF_TTL:
             data = dict(CONF_DEFAULTS)
             try:
-                with _connect() as c:
+                with _db() as c:
                     for row in c.execute("SELECT key, value FROM system_config"):
                         data[row["key"]] = row["value"]
             except sqlite3.DatabaseError:
@@ -117,7 +136,7 @@ def conf():
 
 def set_conf(key, value):
     with _LOCK:
-        with _connect() as c:
+        with _db() as c:
             c.execute(
                 "INSERT INTO system_config(key, value, updated) VALUES(?, ?, ?)"
                 " ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated=excluded.updated",
@@ -190,29 +209,33 @@ def _is_local_addr(o):
 
 
 def real_ip(peer, headers):
-    """返回 (真实客户端 IP, 原始链路字符串)
+    """返回 (真实客户端 IP, 原始链路字符串, 是否来自转发头)
 
     只有直连方是回环/内网（本站的隧道客户端、或本机 Nginx）时才信 X-Forwarded-For，
     否则以 TCP 对端为准，避免别人伪造 XFF 绕过黑名单。
+
+    forwarded=True 表示 IP 取自请求头 —— L4 隧道（如 SakuraFrp 的 frpc）不会自己
+    追加任何头，头里的值可能是客户端伪造的。调用方不得给这种 IP 「本机」特权
+    （is_whitelisted 的回环自动放行只在 forwarded=False 时生效）。
     """
     peer_ip = (peer or "").strip()
     xff = (headers.get("X-Forwarded-For", "") or "").strip() if headers else ""
     xri = (headers.get("X-Real-IP", "") or "").strip() if headers else ""
     chain = xff or xri
     if not chain:
-        return peer_ip, ""
+        return peer_ip, "", False
     if not _is_local_addr(_obj(peer_ip)):
-        return peer_ip, chain
+        return peer_ip, chain, False
     cands = [x.strip() for x in chain.split(",") if x.strip()]
     for cand in cands:                       # 从左往右第一个公网地址就是客户端
         o = _obj(cand)
         if o is not None and not _is_local_addr(o):
-            return str(o), chain
+            return str(o), chain, True
     for cand in reversed(cands):             # 全是内网就取最右边
         o = _obj(cand)
         if o is not None:
-            return str(o), chain
-    return peer_ip, chain
+            return str(o), chain, True
+    return peer_ip, chain, True
 
 
 def match_ip(ip, spec):
@@ -228,13 +251,24 @@ def match_ip(ip, spec):
         return False
 
 
-def is_whitelisted(ip, items=None):
+def _spec_is_local(spec):
+    """白名单条目本身是不是内网/回环网段（这类地址可以被转发头伪造声明）"""
+    try:
+        net = ipaddress.ip_network((spec or "").strip(), strict=False)
+    except (ValueError, TypeError):
+        return False
+    return net.is_loopback or net.is_private or net.is_link_local
+
+
+def is_whitelisted(ip, items=None, forwarded=False):
     o = _obj(ip)
     if o is None:
         return False
-    if o.is_loopback:                        # 本机永远放行，防止把自己锁死
-        return True
+    if o.is_loopback and not forwarded:     # 只有真·直连本机才自动放行（防止把自己锁死）；
+        return True                          # 通过转发头声明的回环地址不享受该特权
     for spec in (items if items is not None else whitelist()):
+        if forwarded and _spec_is_local(spec):
+            continue                          # 头里声明的内网/回环地址同样不可信，白名单里的这类条目对它无效
         if match_ip(ip, spec):
             return True
     return False
@@ -248,7 +282,7 @@ def _bl_rows():
             return _BL_CACHE["rows"]
     rows = []
     try:
-        with _connect() as c:
+        with _db() as c:
             for r in c.execute("SELECT ip, reason, created, expires FROM blacklist ORDER BY created DESC"):
                 rows.append(dict(r))
     except sqlite3.DatabaseError:
@@ -266,8 +300,9 @@ def blacklist_all(include_expired=False):
         expired = bool(r["expires"]) and r["expires"] < now
         if expired and not include_expired:
             continue
-        r["expired"] = expired
-        out.append(r)
+        r2 = dict(r)                        # 返回副本，别改共享缓存里的行对象
+        r2["expired"] = expired
+        out.append(r2)
     return out
 
 
@@ -287,7 +322,7 @@ def blacklist_add(spec, reason="", hours=0):
         raise ValueError("IP / 网段格式不正确")
     exp = time.time() + float(hours) * 3600 if hours and float(hours) > 0 else None
     with _LOCK:
-        with _connect() as c:
+        with _db() as c:
             c.execute(
                 "INSERT INTO blacklist(ip, reason, created, expires) VALUES(?, ?, ?, ?)"
                 " ON CONFLICT(ip) DO UPDATE SET reason=excluded.reason,"
@@ -301,7 +336,7 @@ def blacklist_add(spec, reason="", hours=0):
 def blacklist_remove(spec):
     n = normalize_ip(spec) or str(spec)
     with _LOCK:
-        with _connect() as c:
+        with _db() as c:
             cur = c.execute("DELETE FROM blacklist WHERE ip = ?", (n,))
             removed = cur.rowcount
         _BL_CACHE["rows"] = None
@@ -312,7 +347,7 @@ def blacklist_remove(spec):
 def log_access(ip, ua, method, path, status, chain="", blocked=""):
     try:
         with _LOCK:
-            with _connect() as c:
+            with _db() as c:
                 c.execute(
                     "INSERT INTO access_log(ts, ip, ua, method, path, status, ip_chain, blocked)"
                     " VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
@@ -329,18 +364,24 @@ def query_logs(limit=100, ip="", status="", blocked_only=False):
     sql = "SELECT ts, ip, ua, method, path, status, ip_chain, blocked FROM access_log WHERE 1=1"
     args = []
     if ip:
-        sql += " AND ip LIKE ?"
-        args.append("%" + ip + "%")
+        esc = str(ip).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        sql += " AND ip LIKE ? ESCAPE '\\'"
+        args.append("%" + esc + "%")
     if status:
-        sql += " AND status = ?"
-        args.append(int(status))
+        try:
+            status_i = int(status)
+        except (TypeError, ValueError):
+            status_i = None                 # 非数字的 status 过滤直接忽略，别 500
+        if status_i is not None:
+            sql += " AND status = ?"
+            args.append(status_i)
     if blocked_only:
         sql += " AND blocked <> ''"
     sql += " ORDER BY id DESC LIMIT ?"
     args.append(limit)
     rows = []
     with _LOCK:
-        with _connect() as c:
+        with _db() as c:
             for r in c.execute(sql, args):
                 d = dict(r)
                 d["time_str"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(d["ts"]))
@@ -354,7 +395,7 @@ def log_stats():
     out = {"total": 0, "last24h": 0, "blocked": 0, "unique_ips": 0}
     try:
         with _LOCK:
-            with _connect() as c:
+            with _db() as c:
                 out["total"] = c.execute("SELECT COUNT(*) FROM access_log").fetchone()[0]
                 out["last24h"] = c.execute(
                     "SELECT COUNT(*) FROM access_log WHERE ts >= ?", (day,)).fetchone()[0]
@@ -372,7 +413,7 @@ def prune_logs(max_rows=20000, days=30):
     removed = 0
     try:
         with _LOCK:
-            with _connect() as c:
+            with _db() as c:
                 if days and days > 0:
                     cur = c.execute("DELETE FROM access_log WHERE ts < ?", (time.time() - days * 86400,))
                     removed += cur.rowcount

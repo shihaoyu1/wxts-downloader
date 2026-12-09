@@ -1,4 +1,5 @@
 ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Android-7c4cc8?style=flat-square)
+![ci](https://img.shields.io/github/actions/workflow/status/shihaoyu1/wxts-downloader/ci.yml?branch=main&style=flat-square&label=CI)
 ![license](https://img.shields.io/badge/license-MIT-d65cbe?style=flat-square)
 ![release](https://img.shields.io/github/v/release/shihaoyu1/wxts-downloader?style=flat-square&color=d65cbe)
 ![stars](https://img.shields.io/github/stars/shihaoyu1/wxts-downloader?style=flat-square&color=7c4cc8)
