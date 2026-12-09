@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { ck, exitIfFailed } from "./assert.mjs";
 
 const CHROME = process.env.CHROME_PATH || "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
 const PORT = Number(process.env.CDP_PORT || 9343);
@@ -88,3 +89,5 @@ console.log("截图:", p2);
 
 ws.close();
 try { chrome.kill(); } catch {}
+
+exitIfFailed("admin-security-test");

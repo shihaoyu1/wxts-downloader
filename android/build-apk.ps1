@@ -79,13 +79,30 @@ try {
 Write-Output "[7/8] align + sign"
 & $ZipAlign -f -p 4 (ToNativePath 'build/base.apk') (ToNativePath 'build/aligned.apk')
 if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }
-$ks = ToNativePath 'debug.keystore'
-if (-not (Test-Path $ks)) {
-  & $Keytool -genkeypair -keystore $ks -alias androiddebugkey -storepass android -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-  if ($LASTEXITCODE -ne 0) { throw "keytool failed" }
+
+# FR-HP-07（规格 §4.G）：固定 release 签名信任根，消除「装过旧版请先卸载」。
+#   优先级：WXTS_KEYSTORE 环境变量（受控 release keystore，口令走 WXTS_KEYSTORE_PASS /
+#   WXTS_KEY_PASS / WXTS_KEY_ALIAS，缺省 androiddebugkey/android）→ 仓库内 debug.keystore
+#   （存在即复用：首次生成之后固定不变，覆盖升级不再换签名）。
+#   两种情况都保证「连续两次构建用同一把钥匙」，APK 可被系统安装器直接覆盖升级。
+$ksPass   = if ($env:WXTS_KEYSTORE_PASS) { $env:WXTS_KEYSTORE_PASS } else { 'android' }
+$keyPass  = if ($env:WXTS_KEY_PASS)      { $env:WXTS_KEY_PASS }      else { $ksPass }
+$keyAlias = if ($env:WXTS_KEY_ALIAS)     { $env:WXTS_KEY_ALIAS }     else { 'androiddebugkey' }
+$ks = $null
+if ($env:WXTS_KEYSTORE -and (Test-Path $env:WXTS_KEYSTORE)) {
+  $ks = $env:WXTS_KEYSTORE
+  Write-Output ("sign: using WXTS_KEYSTORE = " + $ks + " (alias " + $keyAlias + ")")
+} else {
+  $ks = ToNativePath 'debug.keystore'
+  if (-not (Test-Path $ks)) {
+    & $Keytool -genkeypair -keystore $ks -alias androiddebugkey -storepass android -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+    if ($LASTEXITCODE -ne 0) { throw "keytool failed" }
+  } else {
+    Write-Output "sign: reusing debug.keystore (fixed since first build)"
+  }
 }
 if (Test-Path (ToNativePath 'build/wxts-downloader.apk')) { Remove-Item (ToNativePath 'build/wxts-downloader.apk') -Force }
-& $ApkSigner sign --ks $ks --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey --out (ToNativePath 'build/wxts-downloader.apk') (ToNativePath 'build/aligned.apk')
+& $ApkSigner sign --ks $ks --ks-pass pass:$ksPass --key-pass pass:$keyPass --ks-key-alias $keyAlias --out (ToNativePath 'build/wxts-downloader.apk') (ToNativePath 'build/aligned.apk')
 if ($LASTEXITCODE -ne 0) { throw "apksigner failed" }
 & $ApkSigner verify (ToNativePath 'build/wxts-downloader.apk')
 if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed" }

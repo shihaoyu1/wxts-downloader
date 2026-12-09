@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { ck, exitIfFailed } from "./assert.mjs";
 
 const CHROME = process.env.CHROME_PATH || "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
 const PORT = Number(process.env.CDP_PORT || 9339);
@@ -105,3 +106,5 @@ console.log("截图3:", await shot("3-unlocked"));
 ws.close();
 try { chrome.kill(); } catch {}
 console.log("截图目录:", OUT);
+
+exitIfFailed("upload-as-is-test");
