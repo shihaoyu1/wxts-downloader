@@ -973,12 +973,13 @@
   }
 
   function pvStreamPreview(stage, zipName, entry) {
+    var pidq = pvPidParam(zipName);
     var streamUrl = "/api/zip-stream?name=" + encodeURIComponent(zipName) +
-                    "&entry=" + encodeURIComponent(entry.name);
+                    "&entry=" + encodeURIComponent(entry.name) + pidq;
     var durUrl = "/api/zip-duration?name=" + encodeURIComponent(zipName) +
-                 "&entry=" + encodeURIComponent(entry.name);
+                 "&entry=" + encodeURIComponent(entry.name) + pidq;
     var mediaUrl = "/api/zip-media?name=" + encodeURIComponent(zipName) +
-                   "&entry=" + encodeURIComponent(entry.name);
+                   "&entry=" + encodeURIComponent(entry.name) + pidq;
 
     stage.innerHTML = "";
     var wrap = document.createElement("div");
@@ -1260,7 +1261,7 @@
       var ui2 = pvMediaShell(stage, "正在准备 60 秒预览…");
       pvFetchBlob(mediaUrl, ui2).then(function (blob) {
         if (!stage.isConnected) return;
-        pvPlayMedia(stage, ui2, blob, zipName, entry.name, "video");
+        pvPlayMedia(stage, ui2, blob, zipName, entry.display || entry.name, "video");
       }).catch(function (e) {
         if (stage.isConnected) pvShowFailure(ui2, "预览加载失败：" + ((e && e.message) || "未知原因"), zipName);
       });
@@ -1299,12 +1300,14 @@
     pvCtx.zipName = zipName;
     pvCtx.entry = entry;
     if (pvCtx.btn) pvCtx.btn.hidden = false;
+    var pidq = pvPidParam(zipName);
     var url = "/api/zip-file?name=" + encodeURIComponent(zipName) +
-              "&entry=" + encodeURIComponent(entry.name);
+              "&entry=" + encodeURIComponent(entry.name) + pidq;
     // 视频/音频/图片走「降质缓存」：服务端先转成小文件再发，隧道带宽才扛得住
     var mediaUrl = "/api/zip-media?name=" + encodeURIComponent(zipName) +
-                   "&entry=" + encodeURIComponent(entry.name);
+                   "&entry=" + encodeURIComponent(entry.name) + pidq;
     var kind = entry.kind;
+    var ext = (entry.name.match(/\.[^.]+$/) || [""])[0].toLowerCase();
     if (kind === "video" && Number(entry.size) > 100 * 1024 * 1024) {
       // 大视频：边转边播整片 + 时长总览（拖到几分几秒就从那段开始往后转）
       pvStreamPreview(stage, zipName, entry);
@@ -1317,7 +1320,7 @@
       pvFetchBlob(mediaUrl, ui).then(function (blob) {
         if (!stage.isConnected) return;
         if (!blob || !blob.size) throw new Error("预览文件是空的");
-        pvPlayMedia(stage, ui, blob, zipName, entry.name, kind);
+        pvPlayMedia(stage, ui, blob, zipName, entry.display || entry.name, kind);
       }).catch(function (e) {
         if (!stage.isConnected) return;
         var reason = (e && e.name === "AbortError") ? "等待超时（转码太久）" : (e && e.message) || "未知原因";
@@ -1338,22 +1341,148 @@
     } else if (kind === "pdf") {
       stage.innerHTML = '<iframe src="' + url + '"></iframe>';
     } else if (kind === "text") {
-      stage.innerHTML = '<pre>读取中…</pre>';
-      fetch(url, { cache: "no-store" })
-        .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); })
-        .then(function (txt) {
-          if (txt.length > 300000) txt = txt.slice(0, 300000) + "\n\n…（内容过长，已截断）";
-          stage.innerHTML = '<pre></pre>';
-          stage.querySelector("pre").textContent = txt;
-        })
-        .catch(function (e) {
-          stage.innerHTML = '<div class="pv-note">这个文件读不出来：' + pvEscape(e.message) + "</div>";
-        });
+      if (ext === ".html" || ext === ".htm") {
+        // HTML 用沙箱 iframe 打开：脚本不执行，样式能看
+        var frame = document.createElement("iframe");
+        frame.className = "pv-html-frame";
+        frame.setAttribute("sandbox", "");
+        frame.src = url + "&as=html";
+        stage.innerHTML = "";
+        stage.appendChild(frame);
+      } else {
+        stage.innerHTML = '<pre>读取中…</pre>';
+        fetch(url, { cache: "no-store" })
+          .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); })
+          .then(function (txt) {
+            if (txt.length > 300000) txt = txt.slice(0, 300000) + "\n\n…（内容过长，已截断）";
+            stage.innerHTML = '<pre></pre>';
+            stage.querySelector("pre").textContent = txt;
+          })
+          .catch(function (e) {
+            stage.innerHTML = '<div class="pv-note">这个文件读不出来：' + pvEscape(e.message) + "</div>";
+          });
+      }
     } else if (kind === "office") {
-      stage.innerHTML = '<div class="pv-note">Office 文档浏览器里没法直接看<br>点右上角「下载」用本地软件打开</div>';
+      pvRenderOffice(stage, zipName, entry, pidq);
     } else {
       stage.innerHTML = '<div class="pv-note">这个类型不支持预览<br>可以直接下载后打开</div>';
     }
+  }
+
+  // ---- 表格 / Word / PPT：服务端解析成 JSON，这里画出来 ----
+  function pvRenderOffice(stage, zipName, entry, pidq) {
+    stage.innerHTML = '<div class="pv-note pv-loading">正在解析文档…</div>';
+    var u = "/api/zip-office?name=" + encodeURIComponent(zipName) +
+            "&entry=" + encodeURIComponent(entry.name) + (pidq || "");
+    fetch(u, { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (!d || !d.ok) throw new Error((d && d.error) || "解析失败");
+        if (!stage.isConnected) return;
+        stage.innerHTML = "";
+        stage.appendChild(pvOfficeView(d));
+      })
+      .catch(function (e) {
+        stage.innerHTML = '<div class="pv-note">这个文档预览不了：' + pvEscape(e.message) +
+          "<br>可以点下面的「⬇ 下载原文件」用本地软件打开</div>";
+      });
+  }
+
+  function pvOfficeView(d) {
+    var box = document.createElement("div");
+    box.className = "pv-office";
+
+    if (d.type === "sheet" && d.sheets && d.sheets.length) {
+      var tabs = document.createElement("div");
+      tabs.className = "pv-tabs";
+      var body = document.createElement("div");
+      body.className = "pv-sheet-wrap";
+      var btns = [];
+      function draw(i) {
+        for (var k = 0; k < btns.length; k++) btns[k].classList.toggle("is-active", k === i);
+        body.innerHTML = "";
+        body.appendChild(pvTable(d.sheets[i].rows));
+      }
+      d.sheets.forEach(function (sh, i) {
+        var b = document.createElement("button");
+        b.type = "button";
+        b.className = "pv-tab";
+        b.textContent = sh.name || ("Sheet" + (i + 1));
+        b.addEventListener("click", function () { draw(i); });
+        btns.push(b);
+        tabs.appendChild(b);
+      });
+      box.appendChild(tabs);
+      box.appendChild(body);
+      draw(0);
+      return box;
+    }
+
+    if (d.type === "doc") {
+      var doc = document.createElement("div");
+      doc.className = "pv-doc";
+      (d.paragraphs || []).forEach(function (p) {
+        var el = document.createElement("p");
+        el.textContent = p;
+        doc.appendChild(el);
+      });
+      if (!doc.childNodes.length) doc.textContent = "（这个文档里没读到文字）";
+      box.appendChild(doc);
+      return box;
+    }
+
+    if (d.type === "slides") {
+      var wrap = document.createElement("div");
+      wrap.className = "pv-slides";
+      (d.slides || []).forEach(function (s, i) {
+        var card = document.createElement("div");
+        card.className = "pv-slide";
+        var no = document.createElement("div");
+        no.className = "pv-slide-no";
+        no.textContent = "第 " + (i + 1) + " 页";
+        card.appendChild(no);
+        (s.texts || []).forEach(function (t, j) {
+          var line = document.createElement("div");
+          line.className = j === 0 ? "pv-slide-title" : "pv-slide-line";
+          line.textContent = t;
+          card.appendChild(line);
+        });
+        wrap.appendChild(card);
+      });
+      box.appendChild(wrap);
+      return box;
+    }
+
+    if (d.type === "table") {
+      box.appendChild(pvTable(d.rows));
+      return box;
+    }
+
+    box.textContent = "这个文档没有可显示的内容";
+    return box;
+  }
+
+  function pvTable(rows) {
+    var wrap = document.createElement("div");
+    wrap.className = "pv-table-wrap";
+    var table = document.createElement("table");
+    table.className = "pv-table";
+    (rows || []).forEach(function (row, ri) {
+      var tr = document.createElement("tr");
+      (row || []).forEach(function (cell) {
+        var td = document.createElement(ri === 0 ? "th" : "td");
+        td.textContent = cell == null ? "" : String(cell);
+        tr.appendChild(td);
+      });
+      if (!row || !row.length) {
+        var td0 = document.createElement("td");
+        td0.textContent = "";
+        tr.appendChild(td0);
+      }
+      table.appendChild(tr);
+    });
+    wrap.appendChild(table);
+    return wrap;
   }
 
   // ---- 压缩包里单个文件的下载（列表里的 ⬇ / 顶部按钮 / 播放器底部按钮共用）----
@@ -1365,7 +1494,7 @@
     if (btn) { btn.disabled = true; btn.textContent = "…"; }
     try {
       var r = await fetch("/api/zip-entry-link?name=" + encodeURIComponent(zipName) +
-                          "&entry=" + encodeURIComponent(entry.name), { cache: "no-store" });
+                          "&entry=" + encodeURIComponent(entry.name) + pvPidParam(zipName), { cache: "no-store" });
       if (r.status === 401) {
         showGate("访问会话已过期，请重新输入访问密钥");
         return;
@@ -1394,7 +1523,7 @@
     if (btn) { btn.disabled = true; btn.textContent = "…"; }
     try {
       var r = await fetch("/api/zip-entry-link?name=" + encodeURIComponent(zipName) +
-                          "&entry=" + encodeURIComponent(entry.name), { cache: "no-store" });
+                          "&entry=" + encodeURIComponent(entry.name) + pvPidParam(zipName), { cache: "no-store" });
       if (r.status === 401) {
         showGate("访问会话已过期，请重新输入访问密钥");
         return;
@@ -1413,6 +1542,152 @@
     } finally {
       if (btn) { btn.disabled = false; btn.textContent = label; }
     }
+  }
+
+  // ---- 加密压缩包：密码只发给服务器，前端记住的是 pid ----
+  var pvPid = {};   // zipName -> pid
+
+  function pvPidParam(zipName) {
+    var pid = pvPid[zipName];
+    return pid ? "&pid=" + encodeURIComponent(pid) : "";
+  }
+
+  async function pvUnlockZip(zipName, password) {
+    var r = await fetch("/api/zip-unlock", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: zipName, password: password }),
+    });
+    if (r.status === 401) { showGate("访问会话已过期，请重新输入访问密钥"); return null; }
+    var j = await r.json().catch(function () { return null; });
+    if (!r.ok || !j || !j.ok) throw new Error((j && j.error) || ("HTTP " + r.status));
+    if (j.pid) pvPid[zipName] = j.pid;
+    return j;
+  }
+
+  function pvLockPanel(listEl, zipName, onUnlocked) {
+    listEl.innerHTML = "";
+    var box = document.createElement("div");
+    box.className = "pv-lock";
+    var t = document.createElement("div");
+    t.className = "pv-lock-title";
+    t.textContent = "🔒 这个压缩包有密码";
+    var sub = document.createElement("div");
+    sub.className = "pv-lock-sub";
+    sub.textContent = "输入密码后才能列出里面的文件、预览和单独下载";
+    var input = document.createElement("input");
+    input.type = "password";
+    input.className = "pv-lock-input";
+    input.placeholder = "压缩包密码";
+    input.autocomplete = "current-password";
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pv-dl pv-lock-btn";
+    btn.textContent = "解锁预览";
+    var msg = document.createElement("div");
+    msg.className = "pv-lock-msg";
+
+    async function submit() {
+      var pwd = String(input.value || "");
+      if (!pwd) { msg.textContent = "先输入密码"; return; }
+      btn.disabled = true;
+      msg.textContent = "正在验证…";
+      try {
+        var j = await pvUnlockZip(zipName, pwd);
+        if (j && j.note) { msg.textContent = j.note; }
+        input.value = "";
+        onUnlocked();
+      } catch (e) {
+        msg.textContent = e.message || "解锁失败";
+      } finally {
+        btn.disabled = false;
+      }
+    }
+    btn.addEventListener("click", submit);
+    input.addEventListener("keydown", function (e) { if (e.key === "Enter") submit(); });
+    box.appendChild(t);
+    box.appendChild(sub);
+    box.appendChild(input);
+    box.appendChild(btn);
+    box.appendChild(msg);
+    listEl.appendChild(box);
+    setTimeout(function () { try { input.focus(); } catch (e) {} }, 30);
+  }
+
+  // 目录树：文件夹可展开/收起，文件行带 ⬇ 和 ⛓
+  function pvFileRow(zipName, node, stage, listEl) {
+    // node.name 只是文件名，接口要的是包内完整路径；单独做一份引用，显示仍然用短名
+    var ref = { name: node.path || node.name, display: node.name, kind: node.kind, size: node.size };
+    var wrap = document.createElement("div");
+    wrap.className = "pv-item-wrap";
+    var b = document.createElement("button");
+    b.type = "button";
+    b.className = "pv-item";
+    b.innerHTML =
+      '<span class="pv-kind">' + pvKindLabel(node.kind) + "</span>" +
+      '<span class="pv-name">' + pvEscape(node.name) + "</span>" +
+      '<span class="pv-size">' + fmtBytes(node.size) + "</span>";
+    b.addEventListener("click", function () {
+      var all = listEl.querySelectorAll(".pv-item");
+      for (var i = 0; i < all.length; i++) all[i].classList.remove("is-active");
+      b.classList.add("is-active");
+      renderPreview(zipName, ref, stage);
+    });
+    var dbtn = document.createElement("button");
+    dbtn.type = "button";
+    dbtn.className = "pv-item-dl";
+    dbtn.title = "单独下载这个文件（不用整包）";
+    dbtn.setAttribute("aria-label", "下载 " + node.name);
+    dbtn.textContent = "⬇";
+    dbtn.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      pvDownloadEntry(zipName, ref, dbtn);
+    });
+    var lbtn = document.createElement("button");
+    lbtn.type = "button";
+    lbtn.className = "pv-item-dl";
+    lbtn.title = "复制这个文件的多线程直链（粘进「多线程下载器」，30 分钟有效）";
+    lbtn.setAttribute("aria-label", "复制多线程直链 " + node.name);
+    lbtn.textContent = "⛓";
+    lbtn.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      pvCopyEntryLink(zipName, ref, lbtn);
+    });
+    wrap.appendChild(b);
+    wrap.appendChild(dbtn);
+    wrap.appendChild(lbtn);
+    return wrap;
+  }
+
+  function pvTree(zipName, node, stage, listEl, depth) {
+    node.children.forEach(function (c) {
+      if (c.type === "dir") {
+        var box = document.createElement("div");
+        box.className = "pv-dir";
+        var head = document.createElement("button");
+        head.type = "button";
+        head.className = "pv-dir-head";
+        head.innerHTML =
+          '<span class="pv-caret">' + (depth < 1 ? "▾" : "▸") + "</span>" +
+          '<span class="pv-dir-icon">📁</span>' +
+          '<span class="pv-dir-name">' + pvEscape(c.name) + "</span>" +
+          '<span class="pv-dir-meta">' + c.count + " 个 · " + fmtBytes(c.size) + "</span>";
+        var kids = document.createElement("div");
+        kids.className = "pv-dir-kids";
+        kids.hidden = depth >= 1;
+        pvTree(zipName, c, stage, kids, depth + 1);
+        head.addEventListener("click", function () {
+          kids.hidden = !kids.hidden;
+          var caret = head.querySelector(".pv-caret");
+          if (caret) caret.textContent = kids.hidden ? "▸" : "▾";
+        });
+        box.appendChild(head);
+        box.appendChild(kids);
+        listEl.appendChild(box);
+      } else {
+        listEl.appendChild(pvFileRow(zipName, c, stage, listEl));
+      }
+    });
   }
 
   async function openPreview(item) {
@@ -1460,63 +1735,42 @@
         listEl.innerHTML = '<p class="key-meta">这个压缩包是空的</p>';
         return;
       }
-      listEl.innerHTML = "";
-      entries.forEach(function (e) {
-        var wrap = document.createElement("div");
-        wrap.className = "pv-item-wrap";
-        var b = document.createElement("button");
-        b.type = "button";
-        b.className = "pv-item";
-        b.innerHTML =
-          '<span class="pv-kind">' + pvKindLabel(e.kind) + "</span>" +
-          '<span class="pv-name">' + pvEscape(e.name) + "</span>" +
-          '<span class="pv-size">' + fmtBytes(e.size) + "</span>";
-        b.addEventListener("click", function () {
-          var all = listEl.querySelectorAll(".pv-item");
-          for (var i = 0; i < all.length; i++) all[i].classList.remove("is-active");
-          b.classList.add("is-active");
-          renderPreview(item.name, e, stage);
-        });
-        var dbtn = document.createElement("button");
-        dbtn.type = "button";
-        dbtn.className = "pv-item-dl";
-        dbtn.title = "单独下载这个文件（不用整包）";
-        dbtn.setAttribute("aria-label", "下载 " + e.name);
-        dbtn.textContent = "⬇";
-        dbtn.addEventListener("click", function (ev) {
-          ev.stopPropagation();
-          pvDownloadEntry(item.name, e, dbtn);
-        });
-        var lbtn = document.createElement("button");
-        lbtn.type = "button";
-        lbtn.className = "pv-item-dl";
-        lbtn.title = "复制这个文件的多线程直链（粘进「多线程下载器」，30 分钟有效）";
-        lbtn.setAttribute("aria-label", "复制多线程直链 " + e.name);
-        lbtn.textContent = "⛓";
-        lbtn.addEventListener("click", function (ev) {
-          ev.stopPropagation();
-          pvCopyEntryLink(item.name, e, lbtn);
-        });
-        wrap.appendChild(b);
-        wrap.appendChild(dbtn);
-        wrap.appendChild(lbtn);
-        listEl.appendChild(wrap);
-        if (!listEl.dataset.picked && e.kind !== "other") {
-          listEl.dataset.picked = "1";
-          b.classList.add("is-active");
-          renderPreview(item.name, e, stage);
+
+      function buildList() {
+        listEl.innerHTML = "";
+        listEl.dataset.picked = "";
+        if (d.encrypted && !pvPid[item.name]) {
+          pvLockPanel(listEl, item.name, function () {
+            stage.innerHTML = '<div class="pv-note">密码对了，正在列出文件…</div>';
+            buildList();
+          });
+          return;
         }
-      });
-      if (!listEl.dataset.picked) {
-        var first = listEl.querySelector(".pv-item");
-        if (first) { first.classList.add("is-active"); renderPreview(item.name, entries[0], stage); }
+        if (d.tree && d.tree.children && d.tree.children.length) {
+          pvTree(item.name, d.tree, stage, listEl, 0);
+        }
+        // 自动挑第一个能预览的文件
+        var firstBtn = null;
+        var all = listEl.querySelectorAll(".pv-item");
+        for (var i = 0; i < all.length; i++) {
+          if (all[i].querySelector(".pv-name")) { firstBtn = all[i]; break; }
+        }
+        if (firstBtn) {
+          firstBtn.classList.add("is-active");
+          var nm = firstBtn.querySelector(".pv-name").textContent;
+          var found = null;
+          (d.entries || []).forEach(function (e) { if (!found && e.name === nm) found = e; });
+          if (found) renderPreview(item.name, found, stage);
+        }
+        if (d.truncated) {
+          var tip = document.createElement("p");
+          tip.className = "key-meta";
+          tip.textContent = "文件太多，这里只列到 " + entries.length + " 个（共 " + d.total + " 个）";
+          listEl.appendChild(tip);
+        }
       }
-      if (d.truncated) {
-        var tip = document.createElement("p");
-        tip.className = "key-meta";
-        tip.textContent = "文件太多，只列出前 " + entries.length + " 个（共 " + d.total + " 个）";
-        listEl.appendChild(tip);
-      }
+
+      buildList();
     } catch (err) {
       listEl.innerHTML = '<p class="key-meta">' + pvEscape(err.message || "读取失败") + "</p>";
     }

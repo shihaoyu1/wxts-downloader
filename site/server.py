@@ -16,6 +16,8 @@ NB 文件站 · 局域网 ZIP 上传下载
 
 import hashlib
 import hmac
+import io
+import csv
 import json
 import mimetypes
 import os
@@ -34,6 +36,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import warnings
+import xml.etree.ElementTree as ET
+
+# AES 加密的 zip（WinZip AES / 7-Zip 的 AES-256）标准库读不了，
+# 装了 pyzipper 就能读；没装也不影响普通 zip 和 ZipCrypto 加密的包。
+try:
+    import pyzipper  # type: ignore
+except Exception:  # pragma: no cover
+    pyzipper = None
 
 try:
     # Python 3.11 起 cgi 被标记弃用，启动时必打一行 DeprecationWarning。
@@ -452,23 +462,295 @@ def safe_zip_path(name):
     return full
 
 
+# ── 加密 zip：密码只放在服务端内存里，前端拿到的是一个 pid ──
+#   pid 跟「哪个压缩包」绑定、1 小时过期；前端每次请求都带 pid，
+#   所以密码本身不会出现在 URL / 日志里。
+_ZIP_PWD = {}
+_ZIP_PWD_LOCK = threading.Lock()
+ZIP_PWD_TTL = 3600
+
+
+def _zip_pwd_cleanup():
+    now = time.time()
+    with _ZIP_PWD_LOCK:
+        for k in [k for k, v in _ZIP_PWD.items() if v["exp"] < now]:
+            _ZIP_PWD.pop(k, None)
+
+
+def make_zip_pid(zip_name, password):
+    _zip_pwd_cleanup()
+    pid = secrets.token_urlsafe(18)
+    raw = password.encode("utf-8") if isinstance(password, str) else password
+    with _ZIP_PWD_LOCK:
+        _ZIP_PWD[pid] = {"zip": zip_name, "pwd": raw, "exp": time.time() + ZIP_PWD_TTL}
+    return pid
+
+
+def zip_pwd_of(pid, zip_name):
+    if not pid:
+        return None
+    with _ZIP_PWD_LOCK:
+        rec = _ZIP_PWD.get(pid)
+        if not rec:
+            return None
+        if rec["exp"] < time.time() or rec["zip"] != zip_name:
+            return None
+        return rec["pwd"]
+
+
+def _fix_zip_name(info):
+    """Windows 上 7-Zip / 资源管理器打的 zip 经常不打 UTF-8 标记，
+    文件名其实是 GBK；zipfile 会按 cp437 解出一堆乱码。这里把原始字节拿回来重新解。"""
+    name = info.filename
+    if info.flag_bits & 0x800:          # 打了 UTF-8 标记，本来就是对的
+        return name
+    try:
+        raw = name.encode("cp437")
+    except UnicodeEncodeError:
+        return name
+    for enc in ("utf-8", "gbk"):
+        try:
+            dec = raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+        if dec != name:
+            return dec
+    return name
+
+
+def _repair_zip_names(zf):
+    """把条目名修正成正常中文，并重建 ZipFile 内部的名字索引，让 getinfo(名字) 还能用"""
+    try:
+        changed = False
+        for i in zf.filelist:
+            fixed = _fix_zip_name(i)
+            if fixed != i.filename:
+                i.filename = fixed
+                changed = True
+        if changed:
+            zf.NameToInfo = {i.filename: i for i in zf.filelist}
+    except Exception:
+        pass
+
+
+def open_zip(path):
+    """优先用 pyzipper（能读 AES 加密的包），没装就退回标准库；顺便修正乱码的文件名"""
+    zf = None
+    if pyzipper is not None:
+        try:
+            zf = pyzipper.AESZipFile(path)
+        except Exception:
+            zf = None
+    if zf is None:
+        zf = zipfile.ZipFile(path)
+    _repair_zip_names(zf)
+    return zf
+
+
+def zip_is_encrypted(infos):
+    return any(i.flag_bits & 0x1 for i in infos)
+
+
+def zip_open_member(zf, info, pwd):
+    """打开压缩包里的一个条目；加密条目要用密码（AES 需要 pyzipper）"""
+    if info.flag_bits & 0x1:
+        if not pwd:
+            raise ValueError("这个文件是加密的，需要先输入密码")
+        return zf.open(info, pwd=pwd)
+    return zf.open(info)
+
+
+def build_zip_tree(infos):
+    """把扁平的条目列表变成目录树，前端按「文件夹 → 里面有什么」显示"""
+    root = {"name": "", "type": "dir", "path": "", "children": [], "count": 0, "size": 0}
+    dirs = {"": root}
+    for i in infos:
+        parts = [p for p in i.filename.split("/") if p]
+        if not parts:
+            continue
+        cur = root
+        curpath = ""
+        for p in parts[:-1]:
+            curpath = (curpath + "/" + p).lstrip("/")
+            node = dirs.get(curpath)
+            if node is None:
+                node = {"name": p, "type": "dir", "path": curpath,
+                        "children": [], "count": 0, "size": 0}
+                dirs[curpath] = node
+                cur["children"].append(node)
+            cur = node
+        cur["children"].append({
+            "name": parts[-1], "type": "file", "path": i.filename,
+            "size": i.file_size, "kind": preview_kind(i.filename),
+            "enc": bool(i.flag_bits & 0x1),
+        })
+
+    def tally(node):
+        n, s = 0, 0
+        for c in node["children"]:
+            if c["type"] == "dir":
+                cn, cs = tally(c)
+                n += cn
+                s += cs
+            else:
+                n += 1
+                s += c.get("size", 0)
+        node["count"], node["size"] = n, s
+        node["children"].sort(key=lambda c: (0 if c["type"] == "dir" else 1, c["name"].lower()))
+        return n, s
+
+    tally(root)
+    return root
+
+
 def zip_entry_list(name, limit=300):
-    """列出压缩包里的文件（跳过目录和 __MACOSX）。"""
+    """列出压缩包里的文件（跳过目录和 __MACOSX），同时给出目录树和是否加密"""
     full = safe_zip_path(name)
     if not full:
         return None
     try:
-        with zipfile.ZipFile(full) as zf:
+        with open_zip(full) as zf:
             infos = [i for i in zf.infolist()
                      if not i.is_dir() and not i.filename.startswith("__MACOSX/")]
             total = len(infos)
-            # 能预览的排前面，同类型按体积从大到小
-            infos.sort(key=lambda i: (preview_kind(i.filename) == "other", -i.file_size))
+            enc = zip_is_encrypted(infos)
+            # 树用全部条目（树本身很轻）；扁平列表仍按「能预览的排前面、同类按体积」裁到 limit
+            tree = build_zip_tree(infos)
+            ordered = sorted(infos, key=lambda i: (preview_kind(i.filename) == "other", -i.file_size))
             items = [{"name": i.filename, "size": i.file_size,
-                      "kind": preview_kind(i.filename)} for i in infos[:limit]]
+                      "kind": preview_kind(i.filename),
+                      "enc": bool(i.flag_bits & 0x1)} for i in ordered[:limit]]
     except (OSError, zipfile.BadZipFile):
         return None
-    return {"entries": items, "total": total, "truncated": total > limit}
+    return {"entries": items, "total": total, "truncated": total > limit,
+            "encrypted": enc, "tree": tree}
+
+
+# ── Office / HTML 预览：直接解析 OOXML（xlsx/docx/pptx 本身就是 zip+XML），不依赖第三方库 ──
+_NS_MAIN = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_NS_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_NS_A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+
+
+def _read_member_bytes(zf, info, pwd, cap=40 * 1024 * 1024):
+    with zip_open_member(zf, info, pwd) as src:
+        return src.read(cap)
+
+
+def _col_index(ref):
+    """A1 -> 0, AA1 -> 26"""
+    n = 0
+    for ch in ref:
+        if "A" <= ch <= "Z":
+            n = n * 26 + (ord(ch) - 64)
+        elif "a" <= ch <= "z":
+            n = n * 26 + (ord(ch) - 96)
+        else:
+            break
+    return max(0, n - 1)
+
+
+def _sheet_rows(xml_bytes, shared, max_rows=300, max_cols=40):
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return []
+    rows = []
+    for r in root.iter(_NS_MAIN + "row"):
+        cells = {}
+        for c in r.iter(_NS_MAIN + "c"):
+            ci = _col_index(c.get("r") or "")
+            if ci >= max_cols:
+                continue
+            t = c.get("t")
+            v = c.find(_NS_MAIN + "v")
+            if t == "s" and v is not None and (v.text or "").strip().isdigit():
+                idx = int(v.text)
+                val = shared[idx] if 0 <= idx < len(shared) else ""
+            elif t == "inlineStr":
+                val = "".join(x.text or "" for x in c.iter(_NS_MAIN + "t"))
+            else:
+                val = v.text if v is not None else ""
+            cells[ci] = (val or "").strip()
+        rows.append([cells.get(i, "") for i in range(max(cells.keys()) + 1)] if cells else [])
+        if len(rows) >= max_rows:
+            break
+    return rows
+
+
+def office_preview(zf, info, pwd):
+    """把 xlsx / docx / pptx / csv 解析成结构化 JSON，前端自己画（不塞 HTML，避免文件里的脚本跑起来）"""
+    ext = os.path.splitext(info.filename)[1].lower()
+    if ext in (".csv", ".tsv"):
+        raw = _read_member_bytes(zf, info, pwd).decode("utf-8-sig", "replace")
+        rows = []
+        for i, row in enumerate(csv.reader(io.StringIO(raw), dialect=("excel-tab" if ext == ".tsv" else "excel"))):
+            if i >= 500:
+                break
+            rows.append(row[:40])
+        return {"type": "table", "rows": rows, "name": info.filename}
+
+    data = _read_member_bytes(zf, info, pwd)
+    if not data:
+        raise ValueError("文件是空的")
+    try:
+        inner = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        raise ValueError("这个 Office 文件结构不认识（可能不是标准的 docx/xlsx/pptx）")
+
+    if ext == ".xlsx":
+        shared = []
+        if "xl/sharedStrings.xml" in inner.namelist():
+            try:
+                sroot = ET.fromstring(inner.read("xl/sharedStrings.xml"))
+                for si in sroot.iter(_NS_MAIN + "si"):
+                    shared.append("".join(t.text or "" for t in si.iter(_NS_MAIN + "t")))
+            except ET.ParseError:
+                shared = []
+        names = []
+        if "xl/workbook.xml" in inner.namelist():
+            try:
+                wroot = ET.fromstring(inner.read("xl/workbook.xml"))
+                for sh in wroot.iter(_NS_MAIN + "sheet"):
+                    names.append(sh.get("name") or "Sheet")
+            except ET.ParseError:
+                pass
+        sheets = []
+        files = sorted(n for n in inner.namelist() if re.match(r"xl/worksheets/sheet\d+\.xml$", n))
+        for idx, sf in enumerate(files[:12]):
+            sheets.append({"name": names[idx] if idx < len(names) else "Sheet%d" % (idx + 1),
+                           "rows": _sheet_rows(inner.read(sf), shared)})
+        return {"type": "sheet", "sheets": sheets, "name": info.filename}
+
+    if ext == ".docx":
+        try:
+            droot = ET.fromstring(inner.read("word/document.xml"))
+        except (KeyError, ET.ParseError):
+            raise ValueError("docx 里没找到正文")
+        paras = []
+        for p in droot.iter(_NS_W + "p"):
+            txt = "".join(t.text or "" for t in p.iter(_NS_W + "t"))
+            if txt.strip():
+                paras.append(txt)
+        return {"type": "doc", "paragraphs": paras, "name": info.filename}
+
+    if ext == ".pptx":
+        files = [n for n in inner.namelist() if re.match(r"ppt/slides/slide\d+\.xml$", n)]
+        files.sort(key=lambda n: int(re.search(r"(\d+)", n).group(1)))
+        slides = []
+        for sf in files[:60]:
+            texts = []
+            try:
+                sroot = ET.fromstring(inner.read(sf))
+            except ET.ParseError:
+                continue
+            for t in sroot.iter(_NS_A + "t"):
+                if (t.text or "").strip():
+                    texts.append(t.text.strip())
+            slides.append({"texts": texts})
+        return {"type": "slides", "slides": slides, "name": info.filename}
+
+    raise ValueError("这个格式还不支持在线预览（只支持 docx / xlsx / pptx / csv）")
 
 
 # --------------------------------------------------------------------------
@@ -1520,7 +1802,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             fp.close()
 
-    def stream_zip_entry(self, zname, entry, attachment=False):
+    def stream_zip_entry(self, zname, entry, attachment=False, pwd=None):
         """把压缩包里的单个条目当文件发出去：支持 Range，可断点续传/多线程。
 
         attachment=True 时带 Content-Disposition: attachment，
@@ -1531,7 +1813,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         try:
-            zf = zipfile.ZipFile(zfull)
+            zf = open_zip(zfull)
             info = zf.getinfo(entry)
         except (KeyError, OSError, zipfile.BadZipFile):
             self.send_error(404)
@@ -1592,7 +1874,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         try:
-            src = zf.open(info)
+            src = zip_open_member(zf, info, pwd)
             if start > 0:
                 src.seek(start)
             remaining = length
@@ -1823,21 +2105,29 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             qse = parse_qs(parsed.query)
             zname = (qse.get("name") or [""])[0]
             entry = (qse.get("entry") or [""])[0]
+            pid = (qse.get("pid") or [""])[0]
             zfull = safe_zip_path(zname)
             if not zfull or not entry:
                 json_response(self, {"ok": False, "error": "参数不全"}, 400)
                 return
             try:
-                with zipfile.ZipFile(zfull) as _zf:
+                with open_zip(zfull) as _zf:
                     _info = _zf.getinfo(entry)
             except (KeyError, OSError, zipfile.BadZipFile):
                 json_response(self, {"ok": False, "error": "压缩包里没有这个文件"}, 404)
                 return
+            if (_info.flag_bits & 0x1) and not zip_pwd_of(pid, zname):
+                json_response(self, {"ok": False, "error": "这个文件是加密的，先在上面输入密码",
+                                     "code": "need_password"}, 403)
+                return
             tok = make_entry_token(zname, entry)
+            url = "/dz/%s?name=%s&entry=%s" % (
+                tok, quote(zname, safe=""), quote(entry, safe=""))
+            if pid and zip_pwd_of(pid, zname):
+                url += "&pid=" + quote(pid, safe="")
             json_response(self, {
                 "ok": True,
-                "url": "/dz/%s?name=%s&entry=%s" % (
-                    tok, quote(zname, safe=""), quote(entry, safe="")),
+                "url": url,
                 "name": entry.rsplit("/", 1)[-1],
                 "size": _info.file_size,
                 "expires_in": DL_LINK_TTL,
@@ -1853,6 +2143,39 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                 data["ok"] = True
                 json_response(self, data)
             return
+        if path == "/api/zip-office":
+            # 表格 / Word / PPT / CSV：解析成结构化 JSON，前端自己画
+            qso = parse_qs(parsed.query)
+            zname = (qso.get("name") or [""])[0]
+            entry = (qso.get("entry") or [""])[0]
+            pid = (qso.get("pid") or [""])[0]
+            pwd = zip_pwd_of(pid, zname)
+            zfull = safe_zip_path(zname)
+            if not zfull or not entry:
+                json_response(self, {"ok": False, "error": "参数不全"}, 400)
+                return
+            try:
+                with open_zip(zfull) as zf:
+                    info = zf.getinfo(entry)
+                    if info.file_size > PREVIEW_MAX_BYTES:
+                        json_response(self, {"ok": False, "error": "文件太大，请直接下载"}, 413)
+                        return
+                    data = office_preview(zf, info, pwd)
+            except KeyError:
+                json_response(self, {"ok": False, "error": "压缩包里没有这个文件"}, 404)
+                return
+            except ValueError as exc:
+                json_response(self, {"ok": False, "error": str(exc)}, 400)
+                return
+            except (RuntimeError, NotImplementedError) as exc:
+                json_response(self, {"ok": False, "error": "解密失败：%s" % exc}, 400)
+                return
+            except (OSError, zipfile.BadZipFile):
+                json_response(self, {"ok": False, "error": "压缩包读取失败"}, 500)
+                return
+            data["ok"] = True
+            json_response(self, data)
+            return
         if path == "/api/zip-media":
             # 预览用的降质文件（视频 480p / 图片缩到 1600 / 音频 96k），走缓存
             qsm = parse_qs(parsed.query)
@@ -1861,6 +2184,19 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             kind = preview_kind(entry)
             if kind not in ("video", "audio", "image"):
                 json_response(self, {"ok": False, "error": "这个类型不支持降质预览"}, 400)
+                return
+            # 加密包里的音视频要转码，得先解密整份到临时文件——太重，这里直接说清楚
+            zfull_m = safe_zip_path(zname)
+            try:
+                with open_zip(zfull_m) as _zfm:
+                    if _zfm.getinfo(entry).flag_bits & 0x1:
+                        json_response(self, {
+                            "ok": False,
+                            "error": "加密包里的音视频不能在线转码预览，请用「⬇ 下载单个文件」或整包下载",
+                        }, 400)
+                        return
+            except (KeyError, OSError, zipfile.BadZipFile):
+                json_response(self, {"ok": False, "error": "压缩包不存在或已损坏"}, 404)
                 return
             try:
                 fp = build_preview(zname, entry, kind)
@@ -1882,7 +2218,7 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                 self.send_error(404)
                 return
             try:
-                zf = zipfile.ZipFile(zfull)
+                zf = open_zip(zfull)
                 info = zf.getinfo(entry)
             except (KeyError, OSError, zipfile.BadZipFile):
                 self.send_error(404)
@@ -1951,7 +2287,7 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                 json_response(self, {"ok": False, "error": "压缩包不存在"}, 404)
                 return
             try:
-                with zipfile.ZipFile(zfull) as _zf:
+                with open_zip(zfull) as _zf:
                     _zf.getinfo(entry)
             except (KeyError, OSError, zipfile.BadZipFile):
                 json_response(self, {"ok": False, "error": "压缩包里的条目不存在"}, 404)
@@ -1986,7 +2322,7 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
 
                 def _feed():
                     try:
-                        with zipfile.ZipFile(zfull) as zf2:
+                        with open_zip(zfull) as zf2:
                             with zf2.open(zf2.getinfo(entry)) as src2:
                                 while not stop["v"]:
                                     buf = src2.read(1 << 20)
@@ -2029,15 +2365,36 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             qsz = parse_qs(parsed.query)
             zname = (qsz.get("name") or [""])[0]
             entry = (qsz.get("entry") or [""])[0]
+            pid = (qsz.get("pid") or [""])[0]
+            want_html = (qsz.get("as") or [""])[0] == "html"
+            pwd = zip_pwd_of(pid, zname)
             zfull = safe_zip_path(zname)
             if not zfull or not entry:
                 self.send_error(404)
                 return
             try:
-                zf = zipfile.ZipFile(zfull)
+                zf = open_zip(zfull)
                 info = zf.getinfo(entry)
             except (KeyError, OSError, zipfile.BadZipFile):
                 self.send_error(404)
+                return
+            if (info.flag_bits & 0x1) and not pwd:
+                try:
+                    zf.close()
+                except Exception:
+                    pass
+                json_response(self, {"ok": False, "error": "这个文件是加密的，需要先输入密码",
+                                     "code": "need_password"}, 403)
+                return
+            try:
+                _probe = zip_open_member(zf, info, pwd)
+                _probe.close()
+            except (RuntimeError, NotImplementedError, ValueError) as exc:
+                try:
+                    zf.close()
+                except Exception:
+                    pass
+                json_response(self, {"ok": False, "error": "解密失败：%s" % exc, "code": "need_password"}, 400)
                 return
             size = info.file_size
             if size > PREVIEW_MAX_BYTES:
@@ -2052,6 +2409,8 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             if not ctype:
                 ext = os.path.splitext(entry)[1].lower()
                 ctype = mimetypes.guess_type("x" + ext)[0] or "application/octet-stream"
+            if want_html:
+                ctype = "text/html; charset=utf-8"
             start, end = 0, size - 1
             partial = False
             rh = self.headers.get("Range", "")
@@ -2081,7 +2440,7 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             try:
-                src = zf.open(info)
+                src = zip_open_member(zf, info, pwd)
                 if start > 0:
                     src.seek(start)
                 remaining = length
@@ -2143,7 +2502,8 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                 # 状态行只能是 latin-1，中文放这里会断连
                 self.send_error(403, "Link expired or invalid")
                 return
-            self.stream_zip_entry(zname2, entry2, attachment=True)
+            pid2 = (qsd2.get("pid") or [""])[0]
+            self.stream_zip_entry(zname2, entry2, attachment=True, pwd=zip_pwd_of(pid2, zname2))
             return
         if path.startswith("/dl/"):
             # 带签名的下载直链：给多线程下载器用，不需要 Cookie
@@ -2212,6 +2572,8 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             return
         if path == "/api/upload":
             self.handle_upload()
+        elif path == "/api/zip-unlock":
+            self.handle_zip_unlock()
         elif path == "/api/delete":
             self.handle_delete()
         elif path == "/api/admin/login":
@@ -2382,6 +2744,49 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
         token = issue_admin_token()
         json_response(self, {"ok": True, "token": token, "ttl": ADMIN_TOKEN_TTL})
 
+    def handle_zip_unlock(self):
+        """输入加密 zip 的密码：验证通过后返回一个 pid，之后的预览/下载都带着它"""
+        try:
+            data = self.read_json_body()
+            zname = str(data.get("name", ""))
+            password = str(data.get("password", ""))
+        except (ValueError, json.JSONDecodeError):
+            json_response(self, {"ok": False, "error": "请求格式不正确"}, 400)
+            return
+        zfull = safe_zip_path(zname)
+        if not zfull:
+            json_response(self, {"ok": False, "error": "压缩包不存在"}, 404)
+            return
+        try:
+            with open_zip(zfull) as zf:
+                infos = [i for i in zf.infolist() if (i.flag_bits & 0x1) and not i.is_dir()]
+                if not infos:
+                    json_response(self, {"ok": True, "pid": "", "note": "这个包没有加密"})
+                    return
+                # 拿第一个加密条目试开，能读出字节就算密码对
+                info = infos[0]
+                raw = password.encode("utf-8")
+                with zf.open(info, pwd=raw) as fh:
+                    fh.read(1)
+        except NotImplementedError as exc:
+            json_response(self, {"ok": False, "error": "这个包是 AES 加密的，服务器缺 pyzipper，暂时解不了：%s" % exc}, 400)
+            return
+        except RuntimeError as exc:
+            msg = str(exc)
+            low = msg.lower()
+            if "password" in low or "bad" in low or "encrypt" in low:
+                json_response(self, {"ok": False, "error": "密码不对"}, 403)
+            else:
+                json_response(self, {"ok": False, "error": "解密失败：%s" % msg}, 400)
+            return
+        except (KeyError, OSError, zipfile.BadZipFile) as exc:
+            json_response(self, {"ok": False, "error": "密码不对或压缩包损坏"}, 403)
+            return
+        except Exception:
+            json_response(self, {"ok": False, "error": "密码不对"}, 403)
+            return
+        pid = make_zip_pid(zname, password)
+        json_response(self, {"ok": True, "pid": pid, "ttl": ZIP_PWD_TTL})
     def handle_delete(self):
         try:
             data = self.read_json_body()
