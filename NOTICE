@@ -1,0 +1,24 @@
+wxts-downloader · 第三方声明与许可边界
+================================================
+
+1. 代码许可
+   本仓库代码以 MIT License 发布（见 LICENSE）。
+
+2. 不在 MIT 范围内的内容（FR-SEC-05，规格 §4.E）
+   「妄想天使」（Angels of Delusion）的名称、角色形象、美术素材
+   （包括 windows/app.ico、android/res/drawable/banner.jpg、
+   android/res/mipmap-*/ic_launcher.png 等）的权利归原权利人所有，
+   不属于本仓库代码许可的授权范围。
+
+3. 受限资产目录
+   任何未获授权的受限素材应放在 assets/proprietary/ 目录下；
+   打包/发布脚本默认不将该目录放入发布物。
+
+4. 项目身份说明
+   本项目是个人非商业同人作品，与《绝区零》官方无关；
+   二进制「关于」信息、User-Agent 与 API 响应不得把上述名称
+   当作商标性标识使用。
+
+5. 第三方组件
+   见 THIRD_PARTY.md（本项目自身代码尽量只用标准库/官方 SDK，
+   无运行时第三方依赖；ffmpeg/ffprobe 为显式外部工具，不随发布物分发）。

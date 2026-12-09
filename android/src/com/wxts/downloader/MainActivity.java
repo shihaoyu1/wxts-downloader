@@ -69,7 +69,7 @@ import javax.net.ssl.X509TrustManager;
 
 /* JADX INFO: loaded from: classes.dex */
 public class MainActivity extends Activity {
-    public static final String AppVersion = "2.10";
+    public static final String AppVersion = "2.11";
     private static final int REQ_PICK_DIR = 1001;
     private static final int DEFAULT_THREADS = 16;
     /** 可选连接数：单连 / 普通 / 极限 / 过载（“1 单连”给不支持分段的源用） */

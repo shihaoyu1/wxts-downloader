@@ -1,5 +1,8 @@
 // 多线程分段下载器 · 图形版
-// 编译：csc /target:winexe /win32icon:app.ico /out:多线程下载器.exe MultiDownloaderGui.cs
+// 编译（README 有完整版）：
+//   csc /target:winexe /win32icon:app.ico /win32manifest:app.manifest ^
+//       /out:多线程下载器.exe MultiDownloaderGui.cs UpdatePubkey.cs
+// app.manifest = PerMonitorV2 高 DPI；UpdatePubkey.cs = 更新清单验签公钥（tools/make_update_key.py 生成）
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -22,7 +25,22 @@ internal static class Program
         for (int i = 0; i < args.Length - 1; i++)
             if (args[i] == "--probe")
             {
-                MainForm.RunSelfTest(args[i + 1]);
+                Environment.ExitCode = MainForm.RunSelfTest(args[i + 1]);
+                return;
+            }
+        // 清单验签模式（CI / 手工检查用）：--check-manifest <manifest.json> [最低清单版本]
+        // 用内嵌公钥验 RSA-SHA256 签名 + 防回滚（manifest_version 下限）+ 防冻结（expires）。
+        // 退出码 0=可信 / 2=不可信 —— 用它把「客户端验签链」纳入 CI。
+        for (int i = 0; i < args.Length - 1; i++)
+            if (args[i] == "--check-manifest")
+            {
+                int floor = 0;
+                if (i + 2 < args.Length)
+                {
+                    int v;
+                    if (int.TryParse(args[i + 2], out v)) floor = v;
+                }
+                Environment.ExitCode = MainForm.RunManifestCheck(args[i + 1], floor);
                 return;
             }
         Application.EnableVisualStyles();
@@ -71,12 +89,47 @@ public class MainForm : Form
     private string outPath_ = "";         // 当前这次下载的落盘路径
     private int phase;                    // 0=空闲 1=下载 2=校验
 
+    // ── 任务模型与事件流（FR-GEN-01/02）：状态机 + 结构化 JSONL 事件 ──
+    // 状态：Queued → Probing → Downloading → Verifying → (Completed | Failed | Paused)
+    private string taskId = "";
+    private string taskState = "Idle";
+    private long eventSeq;
+    private static readonly string EventFile = Path.Combine(Path.GetTempPath(), "wxts-task-events.jsonl");
+    private string taskUrl = "", taskName = "";
+
+    // ── 控制文件（FR-DL-01/02）：<final>.part + <final>.wxts.json，跨会话续传 ──
+    private string finalPath = "";
+    private string partPath = "";
+    private string ctrlPath = "";
+    private List<long[]> doneRanges = new List<long[]>();   // 排序后互不重叠的 [start,end]（闭区间）
+    private readonly object doneLock = new object();
+    private readonly object ctrlSaveLock = new object();
+    private string ctrlEtag = "";
+    private string ctrlLastModified = "";
+    private bool ctrlRanges = true;
+    private string wholeSha256 = "";
+    private string verifyState = "";     // ""=未校验  self_consistent  strong  unverified
+    private long chunkMarks;              // 块完成计数：每 16 块落一次盘（NFR-3）
+    private volatile bool resourceChanged;
+
+    // ── Hooks（FR-UX-01）：命令行只来自本地 settings.ini，服务端不可下发（NFR-9）──
+    private Dictionary<string, string> settingMap = new Dictionary<string, string>();
+
+    // ── 重试 jitter（FR-DL-05）：可注入随机源，固定种子可复现 ──
+    private static readonly Random jitter = new Random(0);
+    private static readonly object jitterLock = new object();
+
+    private static int NextJitter(int lo, int hi)
+    {
+        lock (jitterLock) { return jitter.Next(lo, hi); }
+    }
+
     private volatile bool running, canceling;
     /// 正在跑的请求：点「停止」时直接 Abort，才能立刻中断卡住的 Read
     private readonly List<HttpWebRequest> activeRequests = new List<HttpWebRequest>();
     private Image banner;
     private const int BannerH = 138;
-    public const string AppVersion = "2.9";
+    public const string AppVersion = "2.11";
     private TextBox saveDirBox;
     private GlassButton browseBtn;
     private GlassButton updateBtn;
@@ -105,6 +158,7 @@ public class MainForm : Form
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         DoubleBuffered = true;
+        AutoScaleMode = AutoScaleMode.Dpi;   // FR-TX-01：PerMonitorV2 声明在 app.manifest，容器按 DPI 缩放
         Font = new Font("Microsoft YaHei UI", 9f);
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
         Load += delegate
@@ -428,6 +482,8 @@ public class MainForm : Form
                 if (i <= 0) continue;
                 string k = line.Substring(0, i).Trim();
                 string v = line.Substring(i + 1).Trim();
+                if (k.Length == 0) continue;
+                settingMap[k.ToLowerInvariant()] = v;   // hooks / minsplit 等都从本地 ini 读
                 if (k == "savedir" && v.Length > 0 && Directory.Exists(v)) saveDirBox.Text = v;
                 else if (k == "origin" && v.Length > 0) _lastOrigin = v;
                 else if (k == "sslmode")
@@ -440,21 +496,408 @@ public class MainForm : Form
         }
         catch { }
     }
-
     private void SaveSettings()
     {
         try
         {
             if (!Directory.Exists(SettingsDir)) Directory.CreateDirectory(SettingsDir);
+            settingMap["savedir"] = saveDirBox != null ? saveDirBox.Text.Trim() : "";
+            settingMap["origin"] = _lastOrigin ?? "";
+            settingMap["sslmode"] = sslMode.ToString();
+            // hooks 等非托管键原样写回：settings.ini 是用户本地文件，程序不弄丢用户写的东西
             StringBuilder sb = new StringBuilder();
-            sb.AppendLine("savedir=" + (saveDirBox != null ? saveDirBox.Text.Trim() : ""));
-            sb.AppendLine("origin=" + (_lastOrigin ?? ""));
-            sb.AppendLine("sslmode=" + sslMode);
+            foreach (KeyValuePair<string, string> kv in settingMap)
+                sb.AppendLine(kv.Key + "=" + kv.Value);
             File.WriteAllText(SettingsFile, sb.ToString(), Encoding.UTF8);
         }
         catch { }
     }
-
+    private string SettingGet(string key, string dflt)
+    {
+        string v;
+        return settingMap.TryGetValue(key.ToLowerInvariant(), out v) ? v : dflt;
+    }
+    private void SettingSet(string key, string val)
+    {
+        settingMap[key.ToLowerInvariant()] = val;
+    }
+    // ══════════════════════════════════════════════════════════════════
+    // 任务状态机 / 事件流（FR-GEN-01/02）
+    // ══════════════════════════════════════════════════════════════════
+    private void SetTaskState(string s)
+    {
+        taskState = s;
+        Log("[任务 " + taskId + "] " + s);
+        EmitEvent("task." + s.ToLowerInvariant(), "");
+    }
+    /// 事件对象只含 task_id/seq/ts/event/state/total/got/verify_state 这些安全字段（§5 契约），
+    /// UI 与外部工具都是这条流的消费方；错误信息一律 JsonEsc 后放进 extra。
+    private void EmitEvent(string ev, string extra)
+    {
+        try
+        {
+            eventSeq++;
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{\"task_id\":\"").Append(taskId).Append("\",\"seq\":").Append(eventSeq)
+              .Append(",\"ts\":\"").Append(DateTime.Now.ToString("o")).Append("\",\"event\":\"").Append(ev)
+              .Append("\",\"state\":\"").Append(taskState).Append("\",\"total\":").Append(total)
+              .Append(",\"got\":").Append(Interlocked.Read(ref gotTotal))
+              .Append(",\"verify_state\":\"").Append(verifyState).Append("\"")
+              .Append(extra.Length > 0 ? "," + extra : "")
+              .Append("}");
+            File.AppendAllText(EventFile, sb.ToString() + "\n", Encoding.UTF8);
+        }
+        catch { }
+    }
+    // ══════════════════════════════════════════════════════════════════
+    // Hooks（FR-UX-01，对标 aria2 --on-download-*）：
+    //   settings.ini 里写 on_download_complete=… 即完成时执行；占位符
+    //   {file} {part} {url} {task} {dir}。命令只读本地配置 —— 服务端下发的
+    //   任何内容都不会变成命令（NFR-9）。
+    // ══════════════════════════════════════════════════════════════════
+    private void RunHook(string key)
+    {
+        try
+        {
+            string cmd;
+            if (!settingMap.TryGetValue(key, out cmd) || string.IsNullOrEmpty(cmd)) return;
+            cmd = cmd.Replace("{file}", finalPath ?? "").Replace("{part}", partPath ?? "")
+                     .Replace("{url}", urlBox != null ? (urlBox.Text ?? "") : "")
+                     .Replace("{task}", taskId ?? "")
+                     .Replace("{dir}", finalPath != null && finalPath.Length > 0 ? Path.GetDirectoryName(finalPath) : "");
+            System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", "/c " + cmd);
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            System.Diagnostics.Process.Start(psi);
+            Log("[hook] " + key + " → " + cmd);
+        }
+        catch (Exception ex) { Log("[!] hook " + key + " 执行失败：" + ex.Message); }
+    }
+    // ══════════════════════════════════════════════════════════════════
+    // 极简 JSON 读/写（FR-DL-01 控制文件、探针输出都用 JSON，零第三方依赖）
+    // ══════════════════════════════════════════════════════════════════
+    private static string JsonEsc(string s)
+    {
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder();
+        foreach (char c in s)
+        {
+            if (c == '"' || c == '\\') { sb.Append('\\'); sb.Append(c); }
+            else if (c == '\n') sb.Append("\\n");
+            else if (c == '\r') sb.Append("\\r");
+            else if (c == '\t') sb.Append("\\t");
+            else if (c < ' ') sb.Append("\\u").Append(((int)c).ToString("x4"));
+            else sb.Append(c);
+        }
+        return sb.ToString();
+    }
+    private static string JsonParseString(string s, ref int i)
+    {
+        i++;
+        StringBuilder sb = new StringBuilder();
+        while (i < s.Length)
+        {
+            char c = s[i];
+            if (c == '"') { i++; break; }
+            if (c == '\\' && i + 1 < s.Length)
+            {
+                char e = s[i + 1];
+                if (e == 'u' && i + 5 < s.Length)
+                {
+                    int code;
+                    if (int.TryParse(s.Substring(i + 2, 4), System.Globalization.NumberStyles.HexNumber,
+                                     System.Globalization.CultureInfo.InvariantCulture, out code))
+                        sb.Append((char)code);
+                    i += 6;
+                }
+                else
+                {
+                    if (e == 'n') sb.Append('\n');
+                    else if (e == 'r') sb.Append('\r');
+                    else if (e == 't') sb.Append('\t');
+                    else if (e == 'b') sb.Append('\b');
+                    else if (e == 'f') sb.Append('\f');
+                    else sb.Append(e);
+                    i += 2;
+                }
+                continue;
+            }
+            sb.Append(c);
+            i++;
+        }
+        return sb.ToString();
+    }
+    private static object JsonParseValue(string s, ref int i)
+    {
+        while (i < s.Length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
+        if (i >= s.Length) return null;
+        char c = s[i];
+        if (c == '{')
+        {
+            i++;
+            Dictionary<string, object> m = new Dictionary<string, object>();
+            while (i < s.Length)
+            {
+                while (i < s.Length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == ',')) i++;
+                if (i >= s.Length || s[i] == '}') { i++; break; }
+                if (s[i] != '"') { i++; continue; }
+                string key = JsonParseString(s, ref i);
+                while (i < s.Length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
+                if (i < s.Length && s[i] == ':') i++;
+                object v = JsonParseValue(s, ref i);
+                m[key] = v;
+            }
+            return m;
+        }
+        if (c == '[')
+        {
+            i++;
+            List<object> l = new List<object>();
+            while (i < s.Length)
+            {
+                while (i < s.Length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == ',')) i++;
+                if (i >= s.Length || s[i] == ']') { i++; break; }
+                l.Add(JsonParseValue(s, ref i));
+            }
+            return l;
+        }
+        if (c == '"') return JsonParseString(s, ref i);
+        if (c == 't' && s.Length - i >= 4 && s.Substring(i, 4) == "true") { i += 4; return true; }
+        if (c == 'f' && s.Length - i >= 5 && s.Substring(i, 5) == "false") { i += 5; return false; }
+        if (c == 'n' && s.Length - i >= 4 && s.Substring(i, 4) == "null") { i += 4; return null; }
+        int j = i;
+        while (j < s.Length && (char.IsDigit(s[j]) || s[j] == '-' || s[j] == '+' || s[j] == '.' || s[j] == 'e' || s[j] == 'E')) j++;
+        if (j == i) { i++; return null; }
+        string num = s.Substring(i, j - i);
+        long lv;
+        double dv;
+        if (long.TryParse(num, out lv)) { i = j; return lv; }
+        if (double.TryParse(num, System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out dv)) { i = j; return dv; }
+        i = j;
+        return num;
+    }
+    private static Dictionary<string, object> JsonParseObj(string s)
+    {
+        try
+        {
+            int i = 0;
+            return JsonParseValue(s, ref i) as Dictionary<string, object>;
+        }
+        catch { return null; }
+    }
+    private static long JsonLong(object v, long dflt)
+    {
+        if (v is long) return (long)v;
+        if (v is double) return (long)(double)v;
+        if (v is int) return (long)(int)v;
+        return dflt;
+    }
+    private static string JsonStr(object v, string dflt)
+    {
+        return v is string ? (string)v : dflt;
+    }
+    /// 顶层字符串字段（payload/sig 的 base64 值里没有引号，这个形状够用）
+    private static string JsonTopString(string json, string field)
+    {
+        Match m = Regex.Match(json, "\"" + Regex.Escape(field) + "\"\\s*:\\s*\"([^\"]*)\"");
+        return m.Success ? m.Groups[1].Value : "";
+    }
+    // ══════════════════════════════════════════════════════════════════
+    // 控制文件（FR-DL-01）：写盘必须 tmp → Flush/fsync → 原子替换
+    // ══════════════════════════════════════════════════════════════════
+    private void SaveCtrl()
+    {
+        lock (ctrlSaveLock)
+        {
+            try
+            {
+                StringBuilder sb = new StringBuilder();
+                sb.Append("{\"ver\":1,\"task_id\":\"").Append(taskId).Append("\",\"url\":\"").Append(JsonEsc(taskUrl))
+                  .Append("\",\"out_name\":\"").Append(JsonEsc(taskName))
+                  .Append("\",\"total\":").Append(total).Append(",\"chunk_size\":").Append(chunkSize)
+                  .Append(",\"etag\":\"").Append(JsonEsc(ctrlEtag)).Append("\",\"last_modified\":\"").Append(JsonEsc(ctrlLastModified))
+                  .Append("\",\"ranges\":").Append(ctrlRanges ? "true" : "false")
+                  .Append(",\"threads\":").Append(threadCount)
+                  .Append(",\"updated_at\":\"").Append(DateTime.Now.ToString("o")).Append("\"");
+                sb.Append(",\"done\":[");
+                lock (doneLock)
+                {
+                    for (int k = 0; k < doneRanges.Count; k++)
+                    {
+                        if (k > 0) sb.Append(",");
+                        sb.Append("[").Append(doneRanges[k][0]).Append(",").Append(doneRanges[k][1]).Append("]");
+                    }
+                }
+                sb.Append("],\"whole_sha256\":\"").Append(wholeSha256).Append("\",\"verify_state\":\"").Append(verifyState)
+                  .Append("\",\"got\":").Append(Interlocked.Read(ref gotTotal)).Append("}");
+                string tmp = ctrlPath + ".tmp";
+                using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    byte[] b = Encoding.UTF8.GetBytes(sb.ToString());
+                    fs.Write(b, 0, b.Length);
+                    fs.Flush(true);   // fsync：掉电后不出现「声称有但没落盘」的字节（NFR-3）
+                }
+                if (File.Exists(ctrlPath)) File.Replace(tmp, ctrlPath, null);
+                else File.Move(tmp, ctrlPath);
+            }
+            catch (Exception ex) { Log("[!] 控制文件保存失败：" + ex.Message); }
+        }
+    }
+    /// 恢复：total 一致 + ETag 未变 → 装 done 区间；否则当作全量重下。
+    /// 损坏/不一致只降级（返回 false），绝不把半截状态当真值（FR-DL-01）。
+    private bool LoadCtrl()
+    {
+        try
+        {
+            if (!File.Exists(ctrlPath) || !File.Exists(partPath)) return false;
+            Dictionary<string, object> c = JsonParseObj(File.ReadAllText(ctrlPath, Encoding.UTF8));
+            if (c == null) { Log("[!] 控制文件解析失败，全量重下"); return false; }
+            long t = JsonLong(c.ContainsKey("total") ? c["total"] : null, -1);
+            if (t != total) { Log("[!] 控制文件总长不符（" + t + " ≠ " + total + "），全量重下"); return false; }
+            string et = JsonStr(c.ContainsKey("etag") ? c["etag"] : null, "");
+            if (ctrlEtag.Length > 0 && et.Length > 0 && et != ctrlEtag)
+            { Log("[!] 资源 ETag 已变化，旧进度作废（FR-DL-03）"); return false; }
+            object doneObj;
+            if (c.TryGetValue("done", out doneObj))
+            {
+                List<object> arr = doneObj as List<object>;
+                if (arr != null)
+                    foreach (object o in arr)
+                    {
+                        List<object> pair = o as List<object>;
+                        if (pair == null || pair.Count < 2) continue;
+                        long a = JsonLong(pair[0], -1), b = JsonLong(pair[1], -1);
+                        if (a >= 0 && b >= a && a < total) doneRanges.Add(new long[] { a, Math.Min(b, total - 1) });
+                    }
+            }
+            doneRanges.Sort(delegate(long[] x, long[] y) { return x[0].CompareTo(y[0]); });
+            Log("续传：磁盘已有 " + Human(SumDone()) + "，只重取未完成的区间（FR-DL-02）");
+            return true;
+        }
+        catch (Exception ex) { Log("[!] 控制文件损坏，降级为全量重下：" + ex.Message); return false; }
+    }
+    private long SumDone()
+    {
+        lock (doneLock)
+        {
+            long s = 0;
+            foreach (long[] r in doneRanges) s += r[1] - r[0] + 1;
+            return s;
+        }
+    }
+    private bool IsChunkDone(long idx)
+    {
+        long start = idx * chunkSize;
+        long end = Math.Min(total - 1, start + chunkSize - 1);
+        lock (doneLock)
+        {
+            // 整块覆盖判定：chunkSize 跨会话可能变化，只看起点会误跳「半完成块」。
+            // done 区间互不重叠且有序：块 [start,end] 被完全覆盖 ⟺ 存在区间 r 满足
+            // r[0] <= start 且 r[1] >= end。
+            int lo = 0, hi = doneRanges.Count - 1, best = -1;
+            while (lo <= hi)
+            {
+                int mid = (lo + hi) / 2;
+                if (doneRanges[mid][0] <= start) { best = mid; lo = mid + 1; }
+                else hi = mid - 1;
+            }
+            return best >= 0 && doneRanges[best][1] >= end;
+        }
+    }
+    /// 完成一个块就并入 done 集合（排序后合并相邻/重叠区间）
+    private void MarkChunkDone(long start, long end)
+    {
+        lock (doneLock)
+        {
+            int at = doneRanges.Count;
+            for (int k = 0; k < doneRanges.Count; k++)
+                if (doneRanges[k][0] > start) { at = k; break; }
+            doneRanges.Insert(at, new long[] { start, end });
+            for (int k = doneRanges.Count - 2; k >= 0; k--)
+            {
+                if (doneRanges[k + 1][0] <= doneRanges[k][1] + 1)
+                {
+                    doneRanges[k][1] = Math.Max(doneRanges[k][1], doneRanges[k + 1][1]);
+                    doneRanges.RemoveAt(k + 1);
+                }
+            }
+        }
+    }
+    /// FR-DL-07 断言①：块表覆盖 [0,total) 无空洞
+    private bool RangesCoverWhole()
+    {
+        lock (doneLock)
+        {
+            long expect = 0;
+            foreach (long[] r in doneRanges)
+            {
+                if (r[0] > expect) return false;
+                if (r[1] + 1 > expect) expect = r[1] + 1;
+            }
+            return expect >= total;
+        }
+    }
+    // ══════════════════════════════════════════════════════════════════
+    // 校验和旁挂（FR-UX-06）与 ETag 侧车（FR-UX-03）
+    // ══════════════════════════════════════════════════════════════════
+    /// 找 <final>.sha256 / <final>.sha256sum / sha256sums.txt / checksums.txt，
+    /// 命中同名条目 → 返回期望 hex；没有旁挂 → null（保持 unverified，不得声称通过）
+    private static string FindChecksumSidecar(string finalPath)
+    {
+        try
+        {
+            string baseName = Path.GetFileName(finalPath);
+            string dir = Path.GetDirectoryName(finalPath);
+            string[] files = new string[]
+            {
+                finalPath + ".sha256", finalPath + ".sha256sum",
+                Path.Combine(dir, "sha256sums.txt"), Path.Combine(dir, "checksums.txt")
+            };
+            foreach (string f in files)
+            {
+                if (!File.Exists(f)) continue;
+                foreach (string line in File.ReadAllLines(f))
+                {
+                    string ln = line.Trim();
+                    if (ln.Length < 66) continue;
+                    string hex = ln.Substring(0, 64).ToLowerInvariant();
+                    string rest = ln.Substring(64).Trim().TrimStart('*');
+                    if (rest.Length == 0 || baseName.Equals(rest, StringComparison.OrdinalIgnoreCase)
+                        || baseName.Equals(Path.GetFileName(rest), StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool okHex = true;
+                        foreach (char ch in hex) if (!(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f')) { okHex = false; break; }
+                        if (okHex) return hex;
+                    }
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+    private static void WriteEtagSidecar(string finalPath, string etag, long totalBytes, string sha256)
+    {
+        try
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{\"etag\":\"").Append(etag == null ? "" : etag.Replace("\"", "\\\""))
+              .Append("\",\"total\":").Append(totalBytes)
+              .Append(",\"sha256\":\"").Append(sha256 ?? "")
+              .Append("\",\"ts\":\"").Append(DateTime.Now.ToString("o")).Append("\"}");
+            File.WriteAllText(finalPath + ".wxts.etag", sb.ToString(), Encoding.UTF8);
+        }
+        catch { }
+    }
+    private static Dictionary<string, object> ReadEtagSidecar(string finalPath)
+    {
+        try
+        {
+            if (!File.Exists(finalPath) || !File.Exists(finalPath + ".wxts.etag")) return null;
+            return JsonParseObj(File.ReadAllText(finalPath + ".wxts.etag", Encoding.UTF8));
+        }
+        catch { return null; }
+    }
     // ---------------- 自动更新 ----------------
     // 写死的站点地址：没下载过也能查更新（隧道节点换了两条都能试）
     private static readonly string[] SITE_ORIGINS = new string[] {
@@ -480,25 +923,49 @@ public class MainForm : Form
         Thread t = new Thread(delegate ()
         {
             string lastErr = null;
-            // C-01：不再一刀切关掉证书校验（旧代码每次查更新都把它整个覆盖成 return true，
-            // 连「严格校验」模式也被打穿）。装「内置站点放行、其余照验」的策略（幂等）。
             InstallCertPolicy();
             foreach (string origin in cands)
             {
                 try
                 {
                     string json = HttpGetText(origin + "/api/tool-version");
-                    string ver = JsonFind(json, "windows", "version");
-                    string url = JsonFind(json, "windows", "url");
-                    if (ver.Length == 0 || url.Length == 0) throw new Exception("服务器未返回版本信息");
-                    if (url.StartsWith("/")) url = origin + url;
-                    if (CompareVersions(ver, AppVersion) > 0) AskUpdate(ver, url);
+                    // ── FR-SEC-02：先验签 → 再看版本 → 才谈下载。
+                    // manifest = {payload(base64) + sig(base64)}；公钥编译进客户端（UpdatePubkey.cs）。
+                    string payloadB64 = JsonTopString(json, "payload");
+                    string sigB64 = JsonTopString(json, "sig");
+                    if (payloadB64.Length == 0) throw new Exception("服务器未提供签名清单");
+                    if (sigB64.Length == 0)
+                    {
+                        // NFR-2：无签名 = 不可信，宁可不下（老站点未配置私钥时走这里）
+                        throw new Exception("清单未签名（服务端未配置更新私钥），拒绝自动更新");
+                    }
+                    byte[] payload = Convert.FromBase64String(payloadB64);
+                    if (!VerifyUpdateSig(payload, sigB64))
+                        throw new Exception("清单签名验证失败，已忽略本次更新");
+                    string payloadJson = Encoding.UTF8.GetString(payload);
+                    Dictionary<string, object> pm = JsonParseObj(payloadJson);
+                    long mv = JsonLong(pm != null && pm.ContainsKey("manifest_version") ? pm["manifest_version"] : null, 0);
+                    long expires = JsonLong(pm != null && pm.ContainsKey("expires") ? pm["expires"] : null, 0);
+                    long floor;
+                    if (!long.TryParse(SettingGet("last_manifest_version", "0"), out floor)) floor = 0;
+                    if (mv <= floor)
+                        throw new Exception("清单版本号不升反降（" + mv + " ≤ 已接受 " + floor + "），防回滚拒绝");
+                    if (expires > 0 && expires <= DateTimeOffset.Now.ToUnixTimeSeconds())
+                        throw new Exception("清单已过期（防冻结）");
+                    string ver = JsonFind(payloadJson, "windows", "version");
+                    string url2 = JsonFind(payloadJson, "windows", "url");
+                    string sizeS = JsonFind(payloadJson, "windows", "size");
+                    string sha = JsonFind(payloadJson, "windows", "sha256");
+                    if (ver.Length == 0 || url2.Length == 0) throw new Exception("清单里没有 Windows 版本信息");
+                    if (url2.StartsWith("/")) url2 = origin + url2;
+                    if (CompareVersions(ver, AppVersion) > 0) AskUpdate(ver, url2, sizeS, sha, mv);
                     else if (!silent) SetStatus("已是最新版本 " + AppVersion, Color.FromArgb(123, 224, 138));
                     return;
                 }
                 catch (Exception ex)
                 {
                     lastErr = ex.Message;
+                    Log("[!] 更新检查（" + Shorten(origin, 40) + "）：" + ex.Message);
                 }
             }
             if (!silent) SetStatus("检查更新失败：" + lastErr, Color.FromArgb(255, 150, 150));
@@ -507,7 +974,55 @@ public class MainForm : Form
         t.Start();
     }
 
-    private void AskUpdate(string ver, string url)
+    // ── RSA-SHA256 验签（FR-SEC-02）：公钥编译进客户端，绝不从网络取 ──
+    private static bool VerifyUpdateSig(byte[] payload, string sigB64)
+    {
+        try
+        {
+            byte[] sig = Convert.FromBase64String(sigB64);
+            using (RSACryptoServiceProvider rsa = new RSACryptoServiceProvider())
+            {
+                RSAParameters rp = new RSAParameters();
+                rp.Modulus = Convert.FromBase64String(UpdateKey.N_B64);
+                rp.Exponent = Convert.FromBase64String(UpdateKey.E_B64);
+                rsa.ImportParameters(rp);
+                return rsa.VerifyData(payload, CryptoConfig.MapNameToOID("SHA256"), sig);
+            }
+        }
+        catch { return false; }
+    }
+
+    /// CI / 手工检查清单：退出码 0=可信 / 2=不可信。
+    /// 验签 + 防回滚（manifest_version ≥ floor）+ 防冻结（expires 未过）。
+    public static int RunManifestCheck(string file, int floor)
+    {
+        try
+        {
+            string json = File.ReadAllText(file, Encoding.UTF8);
+            string payloadB64 = JsonTopString(json, "payload");
+            string sigB64 = JsonTopString(json, "sig");
+            if (payloadB64.Length == 0) { Console.WriteLine("payload: (missing)"); return 2; }
+            if (sigB64.Length == 0) { Console.WriteLine("sig: (unsigned) —— NFR-2 拒绝未签名清单"); return 2; }
+            byte[] payload = Convert.FromBase64String(payloadB64);
+            if (!VerifyUpdateSig(payload, sigB64)) { Console.WriteLine("sig: INVALID"); return 2; }
+            string payloadJson = Encoding.UTF8.GetString(payload);
+            Dictionary<string, object> pm = JsonParseObj(payloadJson);
+            long mv = JsonLong(pm != null && pm.ContainsKey("manifest_version") ? pm["manifest_version"] : null, -1);
+            long expires = JsonLong(pm != null && pm.ContainsKey("expires") ? pm["expires"] : null, 0);
+            Console.WriteLine("sig: VALID  manifest_version=" + mv + "  expires=" + expires);
+            if (mv < floor) { Console.WriteLine("manifest_version " + mv + " < floor " + floor + "（防回滚）"); return 2; }
+            if (expires > 0 && expires <= DateTimeOffset.Now.ToUnixTimeSeconds()) { Console.WriteLine("manifest expired（防冻结）"); return 2; }
+            Console.WriteLine("MANIFEST OK");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("manifest check error: " + ex.Message);
+            return 2;
+        }
+    }
+
+    private void AskUpdate(string ver, string url, string sizeS, string sha256, long manifestVersion)
     {
         DialogResult r = DialogResult.No;
         try
@@ -515,14 +1030,13 @@ public class MainForm : Form
             Invoke(new Action(delegate
             {
                 r = MessageBox.Show(this,
-                    "发现新版本 " + ver + "（当前 " + AppVersion + "）。\n现在下载并自动替换吗？",
+                    "发现新版本 " + ver + "（当前 " + AppVersion + "）。\n清单验签通过（RSA-SHA256）。\n现在下载并自动替换吗？",
                     "自动更新", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
             }));
         }
         catch { return; }
         if (r != DialogResult.Yes) return;
-        // C-01：更新包地址来自（可能被劫持的）网络响应，不能拿到就执行：
-        // 必须是 https 且域名在可信名单内，否则宁可不下。
+        // 更新包地址必须 https 且域名在可信名单内（校验过的清单也一样，双保险）
         try
         {
             Uri uu = new Uri(url);
@@ -538,33 +1052,97 @@ public class MainForm : Form
             SetStatus("已取消更新：" + ex.Message, Color.FromArgb(255, 150, 150));
             return;
         }
+        long wantSize = -1;
+        long.TryParse(sizeS, out wantSize);
         try
         {
             string cur = Application.ExecutablePath;
             string tmp = Path.Combine(Path.GetTempPath(), "wxts_update_new.exe");
-            using (WebClient wc = new WebClient())
+            // FR-SEC-02：禁止 WebClient 直接覆盖正在运行的自身 exe —— 先下到 .new，验完再换
+            DownloadUpdateFile(url, tmp);
+            if (wantSize >= 0)
             {
-                wc.Headers.Add("User-Agent", "WxtsUpdater");
-                wc.DownloadFile(url, tmp);
+                long fsz = new FileInfo(tmp).Length;
+                if (fsz != wantSize)
+                    throw new Exception("更新包大小不符（应 " + wantSize + "，得 " + fsz + "），拒绝应用");
             }
-            string bat = Path.Combine(Path.GetTempPath(), "wxts_selfupdate.bat");
-            StringBuilder sb = new StringBuilder();
-            sb.AppendLine("@echo off");
-            sb.AppendLine("timeout /t 2 /nobreak >nul");
-            sb.AppendLine("copy /y \"" + tmp + "\" \"" + cur + "\" >nul");
-            sb.AppendLine("start \"\" \"" + cur + "\"");
-            sb.AppendLine("del \"" + bat + "\"");
-            File.WriteAllText(bat, sb.ToString(), Encoding.Default);
-            System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo(bat);
-            psi.WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden;
-            psi.CreateNoWindow = true;
-            System.Diagnostics.Process.Start(psi);
+            if (sha256.Length > 0)
+            {
+                string got = Sha256File(tmp);
+                if (!string.Equals(got, sha256, StringComparison.OrdinalIgnoreCase))
+                    throw new Exception("更新包 sha256 不符（可能被替换），拒绝应用");
+            }
+            Log("[update] manifest_version=" + manifestVersion + " artifact_sha256=" +
+                Shorten(sha256, 16) + "… sig_verified=true（FR-SEC-04）");
+            // FR-SEC-03 双槽：当前 exe 备份成 .previous（保留回退位）
+            try
+            {
+                File.Copy(cur, cur + ".previous", true);
+                Log("[update] 旧版本已备份：" + cur + ".previous");
+            }
+            catch { }
+            try { if (File.Exists(cur + ".old")) File.Delete(cur + ".old"); } catch { }
+            try
+            {
+                // Windows 允许改名正在运行的 exe：cur → .old，.new → cur，然后启动新进程退出
+                File.Move(cur, cur + ".old");
+                File.Move(tmp, cur);
+            }
+            catch (Exception mex)
+            {
+                // 兜底：退出后由独立 bat 完成覆盖（避免安全软件锁改名时更新直接失败）
+                Log("[!] 原地替换失败（" + mex.Message + "），走退出后覆盖");
+                string bat = Path.Combine(Path.GetTempPath(), "wxts_selfupdate.bat");
+                StringBuilder sb2 = new StringBuilder();
+                sb2.AppendLine("@echo off");
+                sb2.AppendLine("timeout /t 2 /nobreak >nul");
+                sb2.AppendLine("copy /y \"" + tmp + "\" \"" + cur + "\" >nul");
+                sb2.AppendLine("start \"\" \"" + cur + "\"");
+                sb2.AppendLine("del \"" + bat + "\"");
+                File.WriteAllText(bat, sb2.ToString(), Encoding.Default);
+                System.Diagnostics.ProcessStartInfo psi2 = new System.Diagnostics.ProcessStartInfo(bat);
+                psi2.WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden;
+                psi2.CreateNoWindow = true;
+                System.Diagnostics.Process.Start(psi2);
+                SettingSet("last_manifest_version", manifestVersion.ToString());
+                SaveSettings();
+                BeginInvoke(new Action(delegate { Application.Exit(); }));
+                return;
+            }
+            SettingSet("last_manifest_version", manifestVersion.ToString());
+            SaveSettings();
+            Log("[update] 新版本 " + ver + " 已就位，重启…");
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(cur));
             BeginInvoke(new Action(delegate { Application.Exit(); }));
         }
         catch (Exception ex)
         {
             SetStatus("更新失败：" + ex.Message, Color.FromArgb(255, 150, 150));
+            Log("[!] 更新失败：" + ex.Message);
         }
+    }
+
+    private static void DownloadUpdateFile(string url, string dst)
+    {
+        HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+        req.UserAgent = "WxtsUpdater/2";
+        req.Timeout = 60000;
+        req.ReadWriteTimeout = 60000;
+        using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+        using (Stream s = resp.GetResponseStream())
+        using (FileStream fs = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            byte[] buf = new byte[1 << 16];
+            int n;
+            while ((n = s.Read(buf, 0, buf.Length)) > 0) fs.Write(buf, 0, n);
+        }
+    }
+
+    private static string Sha256File(string path)
+    {
+        using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20))
+        using (SHA256 sha = SHA256.Create())
+            return BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
     }
 
     private static string HttpGetText(string url)
@@ -830,59 +1408,70 @@ public class MainForm : Form
 
     private void Work(string url)
     {
+        taskId = Guid.NewGuid().ToString("N");      // FR-GEN-01：稳定任务 ID
+        eventSeq = 0;
+        resourceChanged = false;
         try
         {
             ApplyNetworkMode();
             // ⚠️ 关键：.NET 的 HttpWebRequest 默认「同一主机最多 2 条并发连接」（DefaultConnectionLimit=2），
-            // 不管界面上选了多少条线程，真正同时在跑的只有 2 条 —— 这就是慢成几百 KB/s 的元凶。
             // 必须按连接数把这个上限抬起来，多线程才真的多线程。
             TuneDownloader(threadCount);
-            // C-04：先把多行输入拆成单个链接再探测 —— 以前直接 Probe(带换行的整段文本)，
-            // WebRequest.Create 会抛 UriFormatException，多镜像模式根本走不到这后面
+            // C-04：先把多行输入拆成单个链接再探测
             List<string> urls = SplitUrls(url);
             if (urls.Count == 0) urls.Add(url);
-            url = urls[0];      // 主链接：探测、文件名、镜像判定都以它为准
-            long size;
-            try { size = Probe(url); }
+            url = urls[0];
+            taskUrl = url;
+
+            SetTaskState("Probing");
+            EmitEvent("task.created", "\"src\":\"gui\"");
+            ProbeInfo pi = null;
+            try { pi = ProbeDetailed(url); }
             catch (WebException we)
             {
-                if (we.Response != null) we.Response.Close();   // C-07：错误响应也要关，别漏连接
+                if (we.Response != null) we.Response.Close();
                 if (we.Status == WebExceptionStatus.TrustFailure || we.Status == WebExceptionStatus.SecureChannelFailure)
                 {
                     Log("[!] SSL/TLS 握手失败，已自动切到兼容模式重试");
                     EnableCompatibleTls(true);
-                    size = Probe(url);
+                    pi = ProbeDetailed(url);
                 }
                 else throw;
             }
             catch (Exception ex)
             {
-                // HttpWebRequest 有时把 SSL 错误包成普通 Exception
                 if (IsSslError(ex))
                 {
                     Log("[!] SSL/TLS 握手失败，已自动切到兼容模式重试");
                     EnableCompatibleTls(true);
-                    size = Probe(url);
+                    pi = ProbeDetailed(url);
                 }
                 else throw;
             }
-            if (size <= 0) throw new Exception("拿不到文件大小（链接可能无效或已过期）");
-            total = size;
-            // 关键：每次开始下载都要把「已下字节」清零。
-            // 以前只清了 got，没清 gotTotal（进度条读的是它），
-            // 于是第二次下载会在上一次的基数上继续累加，进度冲到 170% 还不结束。
+            if (pi.Error != null) throw new Exception("探测失败：" + pi.Error);
+            if (pi.NotModified) pi.Size = -1;   // 上层用 sidecar 处理，这里视为拿不到大小
+            if (pi.Size <= 0) throw new Exception("拿不到文件大小（链接可能无效或已过期）");
+            total = pi.Size;
+            ctrlEtag = pi.Etag ?? "";
+            ctrlLastModified = pi.LastModified ?? "";
+            ctrlRanges = pi.Ranges;
+            if (!ctrlRanges)
+                Log("[!] 服务器不支持分段（Accept-Ranges 缺失），降级为单连接（ranges=false，FR-GEN-03）");
             Interlocked.Exchange(ref gotTotal, 0);
 
-            // ── 多源：输入框里贴多行链接就当作同一文件的镜像 ──
+            // ── FR-GEN-04 多源准入：逐个探测，总长完全一致才纳入；不一致记原因并忽略 ──
             List<SourceState> alive = new List<SourceState>();
             foreach (string u in urls)
             {
                 if (u == url) { alive.Add(new SourceState { Url = u }); continue; }
                 try
                 {
-                    long s2 = Probe(u, false);   // C-09：镜像探测不捕获文件名，免得覆盖主链接的结果
-                    if (s2 == size) alive.Add(new SourceState { Url = u });
-                    else Log("[!] 源大小不一致，已忽略：" + Shorten(u, 50) + "（" + Human(s2) + " ≠ " + Human(size) + "）");
+                    ProbeInfo pj = ProbeDetailed(u);
+                    if (pj.Error == null && pj.Size == pi.Size)
+                        alive.Add(new SourceState { Url = u });
+                    else
+                        Log("[!] 源不一致，忽略：" + Shorten(u, 50) + "（" +
+                            (pj.Error != null ? pj.Error : "大小 " + Human(pj.Size) + " ≠ " + Human(pi.Size)) + "，FR-GEN-04）");
                 }
                 catch (Exception ex) { Log("[!] 源连不上，已忽略：" + Shorten(u, 50) + "（" + ex.Message + "）"); }
             }
@@ -890,61 +1479,109 @@ public class MainForm : Form
             if (sources.Length > 1)
                 Log("多源模式：" + sources.Length + " 个源同时下，按块轮换；某个源失败会自动绕开");
 
-            Log("文件大小：" + Human(size));
-            if (lastProbe != null && lastProbe.Error == null && lastProbe.Size > 0)
+            Log("文件大小：" + Human(total) + (ctrlEtag.Length > 0 ? "  ETag " + Shorten(ctrlEtag, 20) : ""));
+            if (pi.Ranges && pi.BytesPerSec > 0)
             {
-                int sug = SuggestThreads(lastProbe);
-                Log("检测：单连接约 " + Human((long)lastProbe.BytesPerSec) + "/s · 建议 " + sug + " 线程（当前 " + threadCount + "）");
+                int sug = SuggestThreads(pi);
+                Log("检测：单连接约 " + Human((long)pi.BytesPerSec) + "/s · 建议 " + sug + " 线程（当前 " + threadCount + "）");
             }
-            Log("连接数：" + threadCount + (threadCount >= 192 ? "（过载模式：占满带宽，可能被对方限速/封 IP）"
-                : threadCount >= 96 ? "（极限模式：连接很多，对方可能限速）" : ""));
-            if (threadCount > 64) Log("提示：并发上限已抬到 " + Math.Max(64, threadCount + 16) + " 条，多线程才真的是多线程");
 
-            string name = !string.IsNullOrEmpty(probeFileName) ? probeFileName : SuggestName(url);
+            string name = !string.IsNullOrEmpty(pi.FileName) ? pi.FileName : SuggestName(url);
             string dir = (saveDirBox != null ? saveDirBox.Text.Trim() : "");
             if (dir.Length == 0) dir = DefaultSaveDir();
             try { if (!Directory.Exists(dir)) Directory.CreateDirectory(dir); } catch { }
             if (!Directory.Exists(dir)) dir = DefaultSaveDir();
-            string outPath = Path.Combine(dir, name);
-            if (File.Exists(outPath))
-                outPath = Path.Combine(dir, Path.GetFileNameWithoutExtension(name) + "-" +
+            string finalCandidate = Path.Combine(dir, name);
+            taskName = name;
+
+            // ── FR-UX-03 ETag 侧车：同名文件已存在且资源未变 → 直接跳过重复下载 ──
+            Dictionary<string, object> sidecar = ReadEtagSidecar(finalCandidate);
+            if (sidecar != null)
+            {
+                long seTotal = JsonLong(sidecar.ContainsKey("total") ? sidecar["total"] : null, -1);
+                if (seTotal == total)
+                {
+                    string setag = JsonStr(sidecar.ContainsKey("etag") ? sidecar["etag"] : null, "");
+                    if (setag.Length > 0)
+                    {
+                        ProbeInfo pk = ProbeDetailed(url, setag);
+                        if (pk.NotModified)
+                        {
+                            finalPath = finalCandidate; partPath = ""; ctrlPath = "";
+                            wholeSha256 = JsonStr(sidecar.ContainsKey("sha256") ? sidecar["sha256"] : null, "");
+                            verifyState = "unverified";   // 跳过 ≠ 校验通过
+                            Log("资源未变（ETag 304），之前已下载过，跳过重复下载（FR-UX-03）：" + finalPath);
+                            SetTaskState("Verifying");
+                            EmitEvent("task.skipped_unchanged", "\"reason\":\"etag_304\"");
+                            SetTaskState("Completed");
+                            RunHook("on_download_complete");
+                            SetProgress(1000);
+                            SetStatus("✅ 已下载过（资源未变，已跳过）", Color.FromArgb(123, 224, 138));
+                            SetSpeed("");
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if (File.Exists(finalCandidate))
+                finalCandidate = Path.Combine(dir, Path.GetFileNameWithoutExtension(name) + "-" +
                     DateTime.Now.ToString("HHmmss") + Path.GetExtension(name));
-            outPath_ = outPath;
-            Log("保存到：" + outPath);
+            finalPath = finalCandidate;
+            partPath = finalPath + ".part";
+            ctrlPath = finalPath + ".wxts.json";
+            outPath_ = partPath;    // 进度显示指向 .part（FR-DL-01：完成后才改名）
+            Log("保存到：" + finalPath + "（下载中：" + partPath + "）");
 
-            // C-11：先看盘够不够再预分配 —— 不够就直接失败，不留半个文件在盘上
+            // ── FR-DL-01/02：控制文件加载，跨会话续传 ──
+            doneRanges.Clear();
+            wholeSha256 = "";
+            verifyState = "";
+            bool resumed = LoadCtrl();
+            long onDiskAlready = SumDone();
+            if (!resumed) onDiskAlready = 0;
+            Interlocked.Exchange(ref gotTotal, onDiskAlready);
+            if (!resumed)
+            {
+                try { if (File.Exists(ctrlPath)) File.Delete(ctrlPath); } catch { }
+            }
+
+            // C-11：先看盘够不够再预分配（续传时只需补缺口）
+            long needBytes = Math.Max(0, total - onDiskAlready);
             long freeBytes = -1;
-            try { freeBytes = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(outPath))).AvailableFreeSpace; }
-            catch { }   // 网络路径/拿不到盘符就跳过预检
-            if (freeBytes >= 0 && freeBytes < total + 64L * 1024 * 1024)
-                throw new Exception("磁盘空间不够：需要约 " + Human(total) + "，目标盘只剩 " + Human(freeBytes));
+            try { freeBytes = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(finalPath))).AvailableFreeSpace; } catch { }
+            if (freeBytes >= 0 && freeBytes < needBytes + 64L * 1024 * 1024)
+                throw new Exception("磁盘空间不够：还需约 " + Human(needBytes) + "，目标盘只剩 " + Human(freeBytes));
 
-            using (FileStream fs = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.Read))
-                fs.SetLength(total);
+            using (FileStream fs = new FileStream(partPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite))
+                if (fs.Length != total) fs.SetLength(total);
 
             startedAt = DateTime.Now;
             Interlocked.Exchange(ref diskBytes, 0);
-            netSmooth = 0;   // C-13：速度平滑值也要随新会话清零
+            netSmooth = 0;
             phase = 1;
-            SetVerify(0, "校验：等下载完成（下完会读一遍文件核对）");
+            SetVerify(0, "校验：等下载完成（覆盖断言 + 回读校验）");
             reporter = new Thread(ReporterLoop);
             reporter.IsBackground = true;
             reporter.Start();
 
-            // ── 小块队列 + 断点续传 ──────────────────────────────────────────
-            // 以前是「一次切成 N 段，每段一条连接下到底」：一条连接被限速/抖动，
-            // 整个文件就得等它，尾段效应非常重。现在改成固定大小的小块放共享队列，
-            // 谁先下完谁领下一块；断了从断点接着下，不重下整段。
-            // 实测（200KB/s/连接、每条连接随机 80~360KB/s 抖动）：47.7s → 22.1s。
-            chunkSize = Math.Max(256 * 1024, Math.Min(8L * 1024 * 1024, total / (threadCount * 8L)));
+            SetTaskState("Downloading");
+            EmitEvent("task.probe_done", "\"ranges\":" + (ctrlRanges ? "true" : "false"));
+            RunHook("on_download_start");
+            SaveCtrl();
+
+            // ── 小块队列 + 断点续传（FR-DL-04：minSplit 可配，默认 256KB）──
+            long minSplit = 256L * 1024;
+            long ms;
+            if (long.TryParse(SettingGet("minsplit", "262144"), out ms) && ms >= 64L * 1024 && ms <= 8L * 1024 * 1024)
+                minSplit = ms;
+            chunkSize = Math.Max(minSplit, Math.Min(8L * 1024 * 1024, total / Math.Max(1, threadCount * 8L)));
             nextChunk = 0;
-            Log("分块：" + Human(chunkSize) + " × " + ((total + chunkSize - 1) / chunkSize) + " 块，由 " + threadCount + " 条连接抢着下");
+            Log("分块：" + Human(chunkSize) + " × " + ((total + chunkSize - 1) / chunkSize) + " 块，由 " + threadCount +
+                " 条连接抢着下" + (onDiskAlready > 0 ? "（续传：跳过已完成的 " + Human(onDiskAlready) + "）" : ""));
 
             List<Thread> list = new List<Thread>();
             string err = null;
-            // C-05：块重试用尽被丢掉时记下块号，Join 后统一串行补测。
-            // 以前直接扔掉 → 预分配的文件里留下全零洞，还跳过校验，
-            // 磁盘上留一个「大小对、内容坏」的假完整文件。
             List<long> failedChunks = new List<long>();
             for (int i = 0; i < threadCount; i++)
             {
@@ -952,13 +1589,28 @@ public class MainForm : Form
                 {
                     try
                     {
-                        while (!canceling)
+                        while (!canceling && !resourceChanged)
                         {
                             long idx = Interlocked.Increment(ref nextChunk) - 1;
                             long cs = idx * chunkSize;
                             if (cs >= total) break;
+                            if (IsChunkDone(idx)) continue;   // FR-DL-02：上次已完成，跳过
                             long ce = Math.Min(total - 1, cs + chunkSize - 1);
-                            try { DownloadChunk(outPath, cs, ce); }
+                            try
+                            {
+                                DownloadChunk(partPath, cs, ce);
+                                MarkChunkDone(cs, ce);
+                                if (Interlocked.Increment(ref chunkMarks) >= 16)
+                                {
+                                    Interlocked.Exchange(ref chunkMarks, 0);
+                                    SaveCtrl();   // 每 16 块落一次盘（NFR-3）
+                                }
+                            }
+                            catch (ResourceChangedException rcEx)
+                            {
+                                if (err == null) err = rcEx.Message;
+                                resourceChanged = true;   // 整个任务立即失效（FR-DL-03）
+                            }
                             catch (Exception) { lock (sync) failedChunks.Add(idx); }
                         }
                     }
@@ -971,49 +1623,82 @@ public class MainForm : Form
             foreach (Thread th in list) th.Join();
 
             // C-05：没啃下来的块串行补一遍（每块小预算 3 次尝试，从断点续传）
-            if (!canceling && failedChunks.Count > 0)
+            if (!canceling && !resourceChanged && failedChunks.Count > 0)
             {
                 failedChunks.Sort();
                 Log("[!] 有 " + failedChunks.Count + " 块下载失败，正在串行重试…");
                 List<long> still = new List<long>();
                 foreach (long idx in failedChunks)
                 {
-                    if (canceling) break;
+                    if (canceling || resourceChanged) break;
                     long cs = idx * chunkSize;
                     long ce = Math.Min(total - 1, cs + chunkSize - 1);
-                    try { DownloadChunk(outPath, cs, ce, 3); }
+                    try { DownloadChunk(partPath, cs, ce, 3); MarkChunkDone(cs, ce); }
                     catch (Exception ex) { still.Add(idx); if (err == null) err = ex.Message; }
                 }
                 failedChunks = still;
             }
+            SaveCtrl();   // 终态落盘
 
-            if (canceling) { phase = 0; SetStatus("已停止（文件不完整）", Color.Orange); SetSpeed(""); Log("[!] 已取消"); return; }
+            if (canceling && !resourceChanged)
+            {
+                phase = 0;
+                SetTaskState("Paused");
+                RunHook("on_download_pause");
+                SetStatus("已停止（进度已保存，可续传）", Color.Orange);
+                SetSpeed("");
+                Log("[!] 已停止（.part 与控制文件已保留，重新开始会续传）");
+                return;
+            }
+            if (resourceChanged)
+            {
+                try { if (File.Exists(ctrlPath)) File.Delete(ctrlPath); } catch { }
+                SetTaskState("Failed");
+                EmitEvent("task.failed", "\"error\":\"resource_changed\"");
+                RunHook("on_download_error");
+                throw new Exception((err != null ? err + "；" : "") +
+                    "服务器资源已变更（ETag/总长变化），旧进度作废，请重新开始任务（FR-DL-03）");
+            }
             if (failedChunks.Count > 0 || err != null)
             {
-                // 抛之前先把文件隔离成 .part：文件按 total 预分配过，缺块的洞全是 0，
-                // 不改名的话大小跟原文件一模一样，看着就是「下完了」。
-                QuarantineIncomplete(outPath);
-                if (failedChunks.Count > 0)
-                    throw new Exception((err != null ? err + "；" : "") + "重试后仍有 " + failedChunks.Count + " 个分块失败，文件不完整");
-                throw new Exception(err);
+                SetTaskState("Failed");
+                EmitEvent("task.failed", "\"error\":\"chunks_failed\"");
+                RunHook("on_download_error");
+                throw new Exception((err != null ? err + "；" : "") + "重试后仍有 " + failedChunks.Count +
+                    " 个分块失败，文件不完整（.part 保留，可续传重试）");
             }
 
-            double secs = Math.Max(0.1, (DateTime.Now - startedAt).TotalSeconds);
-            Log("✅ 下载完成：" + outPath);
-            Log("耗时 " + secs.ToString("0.0") + " 秒，平均 " + Human((long)(total / secs)) + "/s");
-            SetProgress(1000);
-
-            // ── 第二阶段：校验（Steam 那条第二条进度）──
-            // 说明：这个下载器是分块各自定位写同一个文件，没有「把小碎片拼起来」的合并步骤，
-            // 所以要给第二条进度条找一件真正有意义的活：把文件整份读回来算 MD5 并对大小。
+            // ══ 第二阶段：校验（FR-DL-06 三级 + FR-DL-07 三重断言）══
+            SetTaskState("Verifying");
+            EmitEvent("task.verifying", "");
             phase = 2;
-            SetVerify(0, "校验：读取文件核对完整性…");
+            SetVerify(0, "校验：覆盖断言 + 回读校验…");
             SetStatus("校验中…", Color.FromArgb(200, 180, 230));
-            string md5Hex = "";
+
+            bool covered = RangesCoverWhole();
+            long diskLen = -1;
+            using (FileStream fs2 = new FileStream(partPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                diskLen = fs2.Length;
+            long gotSum = SumDone();
+            if (!covered || diskLen != total || gotSum != total)
+            {
+                string why = !covered ? "块表覆盖不完整（存在空洞）"
+                    : (diskLen != total ? "磁盘上 " + diskLen + " 字节，应为 " + total
+                    : "块表字节 " + gotSum + " ≠ " + total);
+                SetTaskState("Failed");
+                EmitEvent("task.failed", "\"error\":\"verify_incomplete\"");
+                RunHook("on_download_error");
+                SetVerify(0, "校验失败：" + why);
+                throw new Exception("VerifyCompletion 断言失败：" + why + "（不改名、.part 保留，FR-DL-07）");
+            }
+
+            // FR-UX-06：校验和旁挂存在 → 强校验；否则自洽校验（记录 sha256 备下次复用）
+            string expectSha = FindChecksumSidecar(finalPath);
+            string shaHex = "";
             try
             {
-                using (FileStream vs = new FileStream(outPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 20))
-                using (MD5 md = MD5.Create())
+                using (FileStream vs = new FileStream(partPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 20))
+                using (SHA256 sha = SHA256.Create())
                 {
                     byte[] vbuf = new byte[1 << 20];
                     long read = 0;
@@ -1021,55 +1706,99 @@ public class MainForm : Form
                     while ((n = vs.Read(vbuf, 0, vbuf.Length)) > 0)
                     {
                         if (canceling) break;
-                        md.TransformBlock(vbuf, 0, n, null, 0);
+                        sha.TransformBlock(vbuf, 0, n, null, 0);
                         read += n;
                         int p = total > 0 ? (int)(read * 1000 / total) : 1000;
                         if (p > 1000) p = 1000;
                         if (p != lastP)
                         {
                             lastP = p;
-                            SetVerify(p, "校验：" + (p / 10.0).ToString("0.0") + "%  ·  " + Human(read) + " / " + Human(total));
+                            SetVerify(p, "校验：回读 " + (p / 10.0).ToString("0.0") + "%  ·  " + Human(read) + " / " + Human(total));
                         }
                     }
-                    if (canceling)
+                    if (!canceling)
                     {
-                        SetVerify(0, "校验：已取消（文件本体已下完，未核对）");
-                    }
-                    else
-                    {
-                        md.TransformFinalBlock(new byte[0], 0, 0);
-                        md5Hex = BitConverter.ToString(md.Hash).Replace("-", "").ToLowerInvariant();
-                        SetVerify(1000, "校验完成 · MD5 " + (md5Hex.Length >= 16 ? md5Hex.Substring(0, 16) + "…" : md5Hex));
+                        sha.TransformFinalBlock(new byte[0], 0, 0);
+                        shaHex = BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
                     }
                 }
-                if (md5Hex.Length > 0) Log("校验：MD5 " + md5Hex);
-                try
-                {
-                    long realLen;
-                    using (FileStream fs2 = new FileStream(outPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                        realLen = fs2.Length;
-                    Log(realLen == total
-                        ? "校验：大小 " + Human(realLen) + " ✓"
-                        : "[!] 校验：磁盘上 " + realLen + " 字节，应该是 " + total + " 字节");
-                }
-                catch { }
             }
             catch (Exception ex)
             {
                 SetVerify(0, "校验跳过：" + ex.Message);
                 Log("[!] 校验失败：" + ex.Message);
             }
-            finally { phase = 0; }
+            wholeSha256 = shaHex;
 
-            // C-03：校验阶段同样能被「停止」打断，这时别再显示「✅ 完成」
-            if (canceling) { SetStatus("已停止（校验已取消）", Color.Orange); SetSpeed(""); Log("[!] 已取消（校验阶段）"); return; }
+            if (canceling)
+            {
+                phase = 0;
+                SetTaskState("Paused");
+                RunHook("on_download_pause");
+                SetVerify(0, "校验：已取消（文件本体已下完，未核对完）");
+                SetStatus("已停止（校验中断，重新开始会续校）", Color.Orange);
+                SetSpeed("");
+                Log("[!] 已取消（校验阶段）");
+                return;
+            }
 
+            if (expectSha != null && shaHex.Length > 0)
+            {
+                if (!string.Equals(shaHex, expectSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    verifyState = "strong";
+                    SetTaskState("Failed");
+                    EmitEvent("task.failed", "\"error\":\"checksum_mismatch\"");
+                    RunHook("on_download_error");
+                    SetVerify(0, "校验失败：sha256 与旁挂不符");
+                    Log("[!] 旁挂校验和不符：期望 " + Shorten(expectSha, 20) + " 实得 " + Shorten(shaHex, 20) + "（强校验失败，不改名）");
+                    SetStatus("下载失败（校验和不符）", Color.FromArgb(255, 120, 120));
+                    return;
+                }
+                verifyState = "strong";
+                Log("校验：sha256 与旁挂一致（强校验通过）");
+            }
+            else if (shaHex.Length > 0)
+            {
+                verifyState = "self_consistent";
+                Log("校验：无旁挂校验和，本次为自洽校验（覆盖+大小+记录 SHA-256），非内容级强校验（FR-DL-06）");
+            }
+            else
+            {
+                verifyState = "unverified";
+                Log("[!] 校验：未能回读，标记 unverified");
+            }
+
+            SaveCtrl();   // sha / verify_state 先进控制文件，再改名
+            // ── FR-DL-01：仅 Completed 后才原子重命名为最终文件名 ──
+            if (File.Exists(finalPath)) { try { File.Delete(finalPath); } catch { } }
+            File.Move(partPath, finalPath);
+            try { if (File.Exists(ctrlPath)) File.Delete(ctrlPath); } catch { }
+            WriteEtagSidecar(finalPath, ctrlEtag, total, wholeSha256);
+
+            double secs = Math.Max(0.1, (DateTime.Now - startedAt).TotalSeconds);
+            Log("✅ 下载完成：" + finalPath);
+            Log("耗时 " + secs.ToString("0.0") + " 秒，平均 " + Human((long)(total / secs)) + "/s");
+            if (wholeSha256.Length > 0) Log("校验：SHA-256 " + wholeSha256);
             SetProgress(1000);
-            SetStatus("✅ 完成  100.0%", Color.FromArgb(123, 224, 138));
+            SetVerify(1000, "校验完成 · SHA-256 " + (wholeSha256.Length >= 16 ? wholeSha256.Substring(0, 16) + "…" : wholeSha256) +
+                " · " + (verifyState == "strong" ? "强校验" : verifyState == "self_consistent" ? "自洽" : "未校验"));
+            SetTaskState("Completed");
+            RunHook("on_download_complete");
+            EmitEvent("task.completed", "\"sha256\":\"" + wholeSha256 + "\"");
+            phase = 0;
+            SetStatus("✅ 完成  100.0%  （" + (verifyState == "strong" ? "强校验通过" : "自洽校验") + "）",
+                Color.FromArgb(123, 224, 138));
             SetSpeed("");
         }
         catch (Exception ex)
         {
+            if (taskState != "Failed" && taskState != "Completed")
+            {
+                SetTaskState("Failed");
+                EmitEvent("task.failed", "\"error\":\"" + JsonEsc(ex.Message) + "\"");
+                RunHook("on_download_error");
+            }
             running = false;
             if (IsSslError(ex))
             {
@@ -1100,7 +1829,7 @@ public class MainForm : Form
 
     private void ReporterLoop()
     {
-        long lastNet = 0, lastDisk = 0;
+        long lastNet = 0, lastDisk = 0, loopTicks = 0;
         DateTime lastAt = DateTime.Now;
         while (running)
         {
@@ -1129,6 +1858,9 @@ public class MainForm : Form
             }
             netSmooth = netSmooth * 0.55 + netBps * 0.45;
             if (chart != null) chart.Push(netSmooth, FreeGB());
+            // FR-DL-01：控制文件周期落盘（6 拍 × 300ms ≈ 1.8s，与每 16 块落盘互补）
+            if (phase == 1 && running && !canceling && (++loopTicks % 6) == 0 && partPath != null && partPath.Length > 0)
+                SaveCtrl();
             Thread.Sleep(300);
         }
     }
@@ -1159,31 +1891,47 @@ public class MainForm : Form
         public double BytesPerSec;
         public string Error;
         public string FileName;
+        public string Etag;          // FR-GEN-03：下载引擎 If-Range 绑定用
+        public string LastModified;  // FR-GEN-03：ETag 缺失时的回退基线
+        public bool NotModified;     // FR-UX-03：If-None-Match 命中 304 → 资源未变
     }
 
-    /// 无界面自检：探测一个链接，把大小/是否支持分段/取到的文件名写进 %TEMP%\wxts-probe.txt
-    public static void RunSelfTest(string url)
+    /// 无界面自检（FR-UX-02）：--probe <链接> → 结构化 JSON 写 %TEMP%\wxts-probe.json
+    /// 并打到 stdout；退出码 0=可下 / 2=失败。替代旧的自由文本。
+    public static int RunSelfTest(string url)
     {
-        string outPath = Path.Combine(Path.GetTempPath(), "wxts-probe.txt");
+        string outPath = Path.Combine(Path.GetTempPath(), "wxts-probe.json");
+        int rc = 0;
+        string json;
         try
         {
             ProbeInfo pi = ProbeDetailed(url);
             string name = !string.IsNullOrEmpty(pi.FileName) ? pi.FileName : SuggestName(url);
-            string line =
-                "url=" + url + "\r\n" +
-                "size=" + pi.Size + "\r\n" +
-                "ranges=" + pi.Ranges + "\r\n" +
-                "bps=" + (long)pi.BytesPerSec + "\r\n" +
-                "name=" + name + "\r\n" +
-                "nameFromHeader=" + (pi.FileName == null ? "(none)" : pi.FileName) + "\r\n" +
-                "error=" + (pi.Error == null ? "(none)" : pi.Error);
-            File.WriteAllText(outPath, line, Encoding.UTF8);
-            Console.WriteLine(line);
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{\"ok\":").Append(pi.Error == null && pi.Size > 0 ? "true" : "false")
+              .Append(",\"url\":\"").Append(JsonEsc(url)).Append("\"")
+              .Append(",\"size\":").Append(pi.Size)
+              .Append(",\"ranges\":").Append(pi.Ranges ? "true" : "false")
+              .Append(",\"bps\":").Append((long)pi.BytesPerSec)
+              .Append(",\"suggest_threads\":").Append(SuggestThreads(pi))
+              .Append(",\"name\":\"").Append(JsonEsc(name)).Append("\"")
+              .Append(",\"name_source\":\"").Append(string.IsNullOrEmpty(pi.FileName) ? "url" : "content-disposition").Append("\"")
+              .Append(",\"etag\":\"").Append(JsonEsc(pi.Etag)).Append("\"")
+              .Append(",\"last_modified\":\"").Append(JsonEsc(pi.LastModified)).Append("\"")
+              .Append(",\"not_modified\":").Append(pi.NotModified ? "true" : "false")
+              .Append(",\"error\":").Append(pi.Error == null ? "null" : "\"" + JsonEsc(pi.Error) + "\"")
+              .Append("}");
+            json = sb.ToString();
+            if (pi.Error != null || pi.Size <= 0) rc = 2;
         }
         catch (Exception ex)
         {
-            File.WriteAllText(outPath, "error=" + ex.Message, Encoding.UTF8);
+            json = "{\"ok\":false,\"url\":\"" + JsonEsc(url) + "\",\"error\":\"" + JsonEsc(ex.Message) + "\"}";
+            rc = 2;
         }
+        try { File.WriteAllText(outPath, json + "\r\n", Encoding.UTF8); } catch { }
+        Console.WriteLine(json);
+        return rc;
     }
 
     private static long ParseTotal(string contentRange)
@@ -1194,8 +1942,14 @@ public class MainForm : Form
         return -1;
     }
 
-    /// 真下载前先摸一下：文件多大、支不支持分段、单连接能跑多快
+    /// 真下载前先摸一下：文件多大、支不支持分段、单连接能跑多快（FR-GEN-03）。
+    /// v2：同时捕获 ETag / Last-Modified（If-Range 绑定），支持 If-None-Match 探测 304。
     private static ProbeInfo ProbeDetailed(string url)
+    {
+        return ProbeDetailed(url, null);
+    }
+
+    private static ProbeInfo ProbeDetailed(string url, string ifNoneMatch)
     {
         ProbeInfo pi = new ProbeInfo();
         try
@@ -1207,13 +1961,25 @@ public class MainForm : Form
             req.ReadWriteTimeout = 20000;
             req.KeepAlive = true;
             req.AddRange(0, sample - 1);
+            if (!string.IsNullOrEmpty(ifNoneMatch)) req.Headers["If-None-Match"] = ifNoneMatch;
             System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
             using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
             using (Stream s = resp.GetResponseStream())
             {
+                pi.Etag = resp.Headers["ETag"];
+                pi.LastModified = resp.Headers["Last-Modified"];
                 pi.FileName = NameFromDisposition(resp.Headers["Content-Disposition"]);
-                pi.Ranges = resp.StatusCode == HttpStatusCode.PartialContent;
-                pi.Size = pi.Ranges ? ParseTotal(resp.Headers["Content-Range"]) : resp.ContentLength;
+                if (resp.StatusCode == HttpStatusCode.NotModified)
+                {
+                    pi.NotModified = true;      // FR-UX-03：资源未变
+                    pi.Ranges = true;
+                    pi.Size = 0;
+                }
+                else
+                {
+                    pi.Ranges = resp.StatusCode == HttpStatusCode.PartialContent;
+                    pi.Size = pi.Ranges ? ParseTotal(resp.Headers["Content-Range"]) : resp.ContentLength;
+                }
                 byte[] buf = new byte[65536];
                 long got = 0;
                 int n;
@@ -1227,10 +1993,26 @@ public class MainForm : Form
                 pi.BytesPerSec = got / secs;
             }
         }
+        catch (WebException wex)
+        {
+            HttpWebResponse r304 = wex.Response as HttpWebResponse;
+            if (r304 != null && r304.StatusCode == HttpStatusCode.NotModified)
+            {
+                // 有的 .NET 栈把 304 当异常抛：同样按「资源未变」处理
+                pi.NotModified = true;
+                pi.Ranges = true;
+                pi.Etag = r304.Headers["ETag"];
+                pi.LastModified = r304.Headers["Last-Modified"];
+                r304.Close();
+            }
+            else
+            {
+                if (wex.Response != null) wex.Response.Close();
+                pi.Error = wex.Message;
+            }
+        }
         catch (Exception ex)
         {
-            WebException wex = ex as WebException;
-            if (wex != null && wex.Response != null) wex.Response.Close();   // C-07：错误响应也要关，别漏连接
             pi.Error = ex.Message;
         }
         return pi;
@@ -1448,46 +2230,6 @@ public class MainForm : Form
         return req;
     }
 
-    private static string probeFileName = null;
-
-    private static long Probe(string url)
-    {
-        return Probe(url, true);
-    }
-
-    /// captureName=false 给镜像探测用：镜像的 Content-Disposition 不许覆盖主链接定下的文件名
-    private static long Probe(string url, bool captureName)
-    {
-        if (captureName) probeFileName = null;
-        HttpWebRequest req = MakeRequest(url, 0, 0);
-        try
-        {
-            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-            {
-                // 压缩包内单文件的直链形如 /dz/<token>?name=...&entry=...，
-                // URL 里没有文件名，只能从 Content-Disposition 拿（服务端已经带了 filename*）。
-                if (captureName) probeFileName = NameFromDisposition(resp.Headers["Content-Disposition"]);
-                if (resp.StatusCode == HttpStatusCode.PartialContent)
-                {
-                    string cr = resp.Headers["Content-Range"];
-                    if (!string.IsNullOrEmpty(cr) && cr.Contains("/"))
-                        return long.Parse(cr.Substring(cr.LastIndexOf('/') + 1).Trim());
-                }
-                return resp.ContentLength;
-            }
-        }
-        catch (WebException we)
-        {
-            int code = 0;
-            HttpWebResponse r = we.Response as HttpWebResponse;
-            if (r != null) code = (int)r.StatusCode;
-            if (we.Response != null) we.Response.Close();   // C-07：错误响应同样要关，别漏连接
-            if (code == 401 || code == 403)
-                throw new Exception("服务器拒绝访问（HTTP " + code + "）。链接可能过期，回网站重新点「多线程」复制。");
-            throw;
-        }
-    }
-
     /// "bytes 100-999/2000" → 100；不是这个形状返回 -1
     private static long ParseContentRangeStart(string cr)
     {
@@ -1505,18 +2247,24 @@ public class MainForm : Form
         return -1;
     }
 
-    /// 下一块从断点续传；多源模式下每次尝试都挑一个还活着的源
+    /// FR-DL-03：资源身份变更（ETag/总长不符）→ 整个任务立即失效，不是普通重试错误
+    private class ResourceChangedException : Exception
+    {
+        public ResourceChangedException(string msg) : base(msg) { }
+    }
+
     private void DownloadChunk(string path, long start, long end)
     {
         DownloadChunk(path, start, end, 8);
     }
 
-    /// maxAttempts：正常阶段沿用原来的 8 次；C-05 的兜底串行重试用小预算 3 次
+    /// maxAttempts：正常阶段 8 次；C-05 的兜底串行重试用小预算 3 次。
+    /// v2：If-Range 绑定（FR-DL-03）+ 错误分层重试（FR-DL-05）+ 指数退避加 jitter。
     private void DownloadChunk(string path, long start, long end, int maxAttempts)
     {
         long pos = start;
         int attempt = 0;
-        while (pos <= end && !canceling)
+        while (pos <= end && !canceling && !resourceChanged)
         {
             SourceState src = PickSource();
             string u = src != null ? src.Url : urlBox.Text.Trim();
@@ -1524,17 +2272,31 @@ public class MainForm : Form
             try
             {
                 req = MakeRequest(u, pos, end);
+                // FR-DL-03：Range 请求带 If-Range —— 服务器返回 200 说明旧字节已不作数
+                if (ctrlEtag.Length > 0) req.Headers["If-Range"] = ctrlEtag;
+                else if (ctrlLastModified.Length > 0) req.Headers["If-Range"] = ctrlLastModified;
                 lock (activeRequests) activeRequests.Add(req);
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 {
-                    // C-06：必须是 206，且（带 Content-Range 时）起点要等于请求的 pos。
-                    // 有的服务器/镜像无视 Range 直接 200 回全量 —— 以前照样从 pos 写起，
-                    // 等于把文件开头错位塞进去（静默损坏）。现在计一次源失败，喂给轮换绕开。
+                    // C-06 + FR-DL-03：必须 206；200 且 ETag 已变 → 资源变更（任务级失效）
                     if (resp.StatusCode != HttpStatusCode.PartialContent)
+                    {
+                        if (resp.StatusCode == HttpStatusCode.OK)
+                        {
+                            string netag = resp.Headers["ETag"];
+                            if (ctrlEtag.Length > 0 && netag != null && netag != ctrlEtag)
+                                throw new ResourceChangedException(
+                                    "资源 ETag 已变更（" + Shorten(ctrlEtag, 16) + " → " + Shorten(netag, 16) + "），旧字节不可再拼接");
+                        }
                         throw new Exception("源未按 Range 返回 206（得到 HTTP " + (int)resp.StatusCode + "）");
+                    }
                     long crStart = ParseContentRangeStart(resp.Headers["Content-Range"]);
                     if (crStart >= 0 && crStart != pos)
                         throw new Exception("Content-Range 起点不符：请求 " + pos + "，得到 " + crStart);
+                    long crTotal = ParseTotal(resp.Headers["Content-Range"]);
+                    if (crTotal >= 0 && crTotal != total)
+                        throw new ResourceChangedException(
+                            "Content-Range 总长不符：期望 " + total + "，得到 " + crTotal + "（FR-DL-03）");
                     using (Stream s = resp.GetResponseStream())
                     using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Write,
                              FileShare.ReadWrite, 1 << 16, FileOptions.RandomAccess))
@@ -1544,7 +2306,7 @@ public class MainForm : Form
                         int k;
                         while (pos <= end && (k = s.Read(buf, 0, (int)Math.Min(buf.Length, end - pos + 1))) > 0)
                         {
-                            if (canceling) return;
+                            if (canceling || resourceChanged) return;
                             fs.Write(buf, 0, k);
                             pos += k;
                             AddGot(k);
@@ -1553,16 +2315,32 @@ public class MainForm : Form
                     }
                 }
             }
+            catch (ResourceChangedException) { throw; }
             catch (Exception ex)
             {
                 WebException wex = ex as WebException;
-                if (wex != null && wex.Response != null) wex.Response.Close();   // C-07：错误响应也要关，别漏连接
-                if (canceling) return;          // 用户点了停止：Abort 会抛异常，直接退出
+                if (wex != null && wex.Response != null)
+                {
+                    HttpWebResponse errResp = wex.Response as HttpWebResponse;
+                    int code = errResp != null ? (int)errResp.StatusCode : 0;
+                    wex.Response.Close();
+                    // FR-DL-05：按错误类型分层，不搞统一计数
+                    if (code == 401 || code == 403)
+                        throw new Exception("服务器拒绝访问（HTTP " + code + "）。链接可能过期，回网站重新点「多线程」复制。");
+                    if (code == 416)
+                    {
+                        if (src != null) src.Fails = 100;   // 该源立即失效，不可重试
+                        throw new Exception("源返回 416（区间已不可用），源标记失效（FR-DL-05）");
+                    }
+                }
+                if (canceling || resourceChanged) return;
                 if (src != null && Interlocked.Increment(ref src.Fails) == 3)
                     Log("[!] 源不稳定，暂时绕开：" + Shorten(src.Url, 60));
                 if (IsSslError(ex)) EnableCompatibleTls(true);
                 if (++attempt > maxAttempts) throw;
-                Thread.Sleep(250 * Math.Min(attempt, 4));
+                // FR-DL-05：指数退避 + jitter（可注入随机源、固定种子可复现）
+                int backoff = 250 << Math.Min(attempt, 4);
+                Thread.Sleep(backoff + NextJitter(0, 250));
             }
             finally
             {
@@ -1571,24 +2349,6 @@ public class MainForm : Form
                     lock (activeRequests) activeRequests.Remove(req);
                 }
             }
-        }
-    }
-
-    /// 下载没成功时把落盘文件隔离成 .part：文件按 total 预分配过，缺块的洞全是 0，
-    /// 不改名的话大小跟原文件一模一样，看着就是「下完了」。改名不成再删，都不成至少把话说清楚。
-    private void QuarantineIncomplete(string path)
-    {
-        try
-        {
-            string part = path + ".part";
-            try { if (File.Exists(part)) File.Delete(part); } catch { }
-            File.Move(path, part);
-            Log("[!] 不完整文件已改名：" + part);
-        }
-        catch (Exception ex)
-        {
-            try { File.Delete(path); Log("[!] 不完整文件无法改名（" + ex.Message + "），已删除：" + path); }
-            catch (Exception ex2) { Log("[!] 不完整文件无法改名也无法删除（" + ex2.Message + "），请手动处理：" + path); }
         }
     }
 
@@ -1936,10 +2696,10 @@ public class SpeedChart : Control
         double freeNow = 0;
         for (int i = count - 1; i >= 0 && i >= count - 10; i--) { double v = free[Idx(i)]; if (v > 0) { freeNow = v; break; } }
         string legend = "网络 " + HumanStatic((long)netNow) + "/s   ·   磁盘剩余 " + freeNow.ToString("0.00") + " GB";
-        using (SolidBrush tb = new SolidBrush(Color.FromArgb(200, 176, 158, 206)))
-            g.DrawString(legend, Font, tb, 8, 2);
-        using (SolidBrush pb = new SolidBrush(Color.FromArgb(120, 156, 134, 184)))
-            g.DrawString("峰值 " + HumanStatic((long)netMax) + "/s", Font, pb, Width - 78, 2);
+        // FR-TX-02：自绘文字统一走 GDI TextRenderer（与标准控件同一条渲染路径）
+        TextRenderer.DrawText(g, legend, Font, new Point(8, 2), Color.FromArgb(200, 176, 158, 206));
+        TextRenderer.DrawText(g, "峰值 " + HumanStatic((long)netMax) + "/s", Font, new Point(Width - 78, 2),
+            Color.FromArgb(120, 156, 134, 184));
     }
 
     private static string HumanStatic(long v)

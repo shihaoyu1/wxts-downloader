@@ -17,6 +17,7 @@ NB 文件站 · 局域网 ZIP 上传下载
 import hashlib
 import hmac
 import io
+import base64
 import csv
 import json
 import mimetypes
@@ -38,6 +39,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 import xml.etree.ElementTree as ET
 
 import security
+import updatesig
 
 # AES 加密的 zip（WinZip AES / 7-Zip 的 AES-256）标准库读不了，
 # 装了 pyzipper 就能读；没装也不影响普通 zip 和 ZipCrypto 加密的包。
@@ -310,11 +312,92 @@ def expected_access_hash(key, window):
 # --------------------------------------------------------------------------
 # 下载直链签名
 #   用途：给「多线程下载器」用。下载器跑在别人电脑上，没有浏览器的 nb_access
-#   Cookie，所以给它一条带时效签名的直链：/dl/<exp-sig>/<文件名>。
+#   Cookie，所以给它一条带时效签名的直链：/dl/<exp-nonce-sig>/<文件名>。
 #   链接 30 分钟有效，拿到链接的人只能下这一个文件，不会因此获得站内访问权。
+#
+#   FR-SRV-01（规格 §4.C）：待签字段补齐 method / 规范 path / nonce / sig_version。
+#   nonce 在签发时随机生成、绑定进签名：同一条链接的多次 Range 请求属同一
+#   「已受理会话」；不同链接之间不能互相挪用签名（跨链接重放会因 nonce 不匹配而 403）。
+#
+#   FR-SRV-02（规格 §4.C）：区分「签发有效期」与「已受理会话」：
+#     * 有效期内首次请求 → 记录会话（nonce → 最近活跃时间）；
+#     * 有效期过后，若该链接的会话最近仍在活跃（宽限期内）→ 仍放行，续接断点；
+#     * 过期且无活跃会话 → 403。大文件拖到一半不会突然断。宽度 = TTL 的一半。
 # --------------------------------------------------------------------------
 DL_LINK_TTL = 1800
+DL_SESSION_GRACE = 900          # 已受理会话的过期后宽限（秒）
 _DL_SECRET_CACHE = {"v": ""}
+_DL_SESSIONS = {}                # nonce -> 最近活跃时间戳（已受理会话表）
+_DL_SESSIONS_LOCK = threading.Lock()
+
+
+def _dl_session_touch(nonce):
+    """记录/刷新一个已受理会话；顺手清理过期项，防无限增长。"""
+    now = time.time()
+    with _DL_SESSIONS_LOCK:
+        _DL_SESSIONS[nonce] = now
+        if len(_DL_SESSIONS) > 4096:
+            stale = [k for k, v in _DL_SESSIONS.items()
+                     if now - v > DL_SESSION_GRACE + DL_LINK_TTL]
+            for k in stale:
+                _DL_SESSIONS.pop(k, None)
+
+
+def _dl_session_recent(nonce):
+    """宽限期内是否仍是被受理过的活跃会话。"""
+    now = time.time()
+    with _DL_SESSIONS_LOCK:
+        last = _DL_SESSIONS.get(nonce)
+        return last is not None and now - last <= DL_SESSION_GRACE
+
+
+def _hmac_sig(msg):
+    return hmac.new(dl_secret().encode("utf-8"), msg.encode("utf-8"),
+                    hashlib.sha256).hexdigest()[:32]
+
+
+def make_dl_token(name, ttl=DL_LINK_TTL):
+    # 用 JSON 数组当签名载荷：名称里可以有 "|"，旧式 "name|exp" 拼接存在歧义碰撞的可能。
+    # v2：载荷补 method / 规范 path / nonce / sig_version（FR-SRV-01）。
+    exp = int(time.time()) + max(60, int(ttl))
+    nonce = secrets.token_hex(8)
+    msg = json.dumps(["dl", "GET", "/dl/" + name, name, nonce, exp, "sig1"],
+                      ensure_ascii=False, separators=(",", ":"))
+    return "%d-%s-%s" % (exp, nonce, _hmac_sig(msg))
+
+
+def check_dl_token(token, name):
+    # 三段式（exp-nonce-sig）走新校验；两段式（exp-sig）是旧客户端链接，兼容校验
+    try:
+        parts = str(token).split("-")
+        if len(parts) == 3:
+            exp_s, nonce, sig = parts
+        elif len(parts) == 2:
+            exp_s, sig = parts
+            nonce = None
+        else:
+            return False
+        exp = int(exp_s)
+    except (ValueError, AttributeError):
+        return False
+    if exp >= time.time():
+        ok = _check_dl_hmac(name, exp, nonce, sig)
+    elif nonce is not None and _dl_session_recent(nonce):
+        # FR-SRV-02：已受理会话宽限 —— 有效期内开过的传输，过期后仍可续接
+        ok = _check_dl_hmac(name, exp, nonce, sig)
+    else:
+        return False
+    if ok and nonce is not None:
+        _dl_session_touch(nonce)
+    return ok
+
+
+def _check_dl_hmac(name, exp, nonce, sig):
+    msg = json.dumps(["dl", "GET", "/dl/" + name, name, nonce, exp, "sig1"]
+                     if nonce is not None else
+                     ["dl", name, exp],
+                     ensure_ascii=False, separators=(",", ":"))
+    return secrets.compare_digest(_hmac_sig(msg), sig)
 
 
 def dl_secret():
@@ -334,48 +417,44 @@ def dl_secret():
         return secret
 
 
-def make_dl_token(name, ttl=DL_LINK_TTL):
-    # 用 JSON 数组当签名载荷：名称里可以有 "|"，旧式 "name|exp" 拼接存在歧义碰撞的可能
-    exp = int(time.time()) + max(60, int(ttl))
-    msg = json.dumps(["dl", name, exp], ensure_ascii=False, separators=(",", ":"))
-    sig = hmac.new(dl_secret().encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
-    return "%d-%s" % (exp, sig)
-
-
-def check_dl_token(token, name):
-    try:
-        exp_s, sig = str(token).split("-", 1)
-        exp = int(exp_s)
-    except (ValueError, AttributeError):
-        return False
-    if exp < time.time():
-        return False
-    msg = json.dumps(["dl", name, exp], ensure_ascii=False, separators=(",", ":"))
-    want = hmac.new(dl_secret().encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
-    return secrets.compare_digest(want, sig)
-
-
 # 压缩包内单个文件的下载直链：把「包名 + 条目名」一起签进 token，
 # 这样链接既不能换包也不能换文件，过期时间同整包直链。
 # 载荷用 JSON 数组 —— zip 内条目名可以包含 "|"，旧式 "e|zip|entry|exp" 字符串拼接存在歧义碰撞。
+# v2：同样补 method / 规范 path / nonce / sig_version（FR-SRV-01），
+#     并纳入会话宽限（FR-SRV-02），与整包直链共用 _dl_session_* 语义。
 def make_entry_token(zip_name, entry, ttl=DL_LINK_TTL):
     exp = int(time.time()) + max(60, int(ttl))
-    msg = json.dumps(["e", zip_name, entry, exp], ensure_ascii=False, separators=(",", ":"))
-    sig = hmac.new(dl_secret().encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
-    return "%d-%s" % (exp, sig)
+    nonce = secrets.token_hex(8)
+    msg = json.dumps(["e", "GET", "/dz/" + zip_name + "#" + entry, zip_name, entry,
+                      nonce, exp, "sig1"],
+                      ensure_ascii=False, separators=(",", ":"))
+    return "%d-%s-%s" % (exp, nonce, _hmac_sig(msg))
 
 
 def check_entry_token(token, zip_name, entry):
     try:
-        exp_s, sig = str(token).split("-", 1)
+        parts = str(token).split("-")
+        if len(parts) == 3:
+            exp_s, nonce, sig = parts
+        elif len(parts) == 2:
+            exp_s, sig = parts
+            nonce = None
+        else:
+            return False
         exp = int(exp_s)
     except (ValueError, AttributeError):
         return False
-    if exp < time.time():
+    if exp < time.time() and not (nonce is not None and _dl_session_recent(nonce)):
         return False
-    msg = json.dumps(["e", zip_name, entry, exp], ensure_ascii=False, separators=(",", ":"))
-    want = hmac.new(dl_secret().encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
-    return secrets.compare_digest(want, sig)
+    msg = json.dumps(["e", "GET", "/dz/" + zip_name + "#" + entry, zip_name, entry,
+                      nonce, exp, "sig1"]
+                     if nonce is not None else
+                     ["e", zip_name, entry, exp],
+                     ensure_ascii=False, separators=(",", ":"))
+    ok = secrets.compare_digest(_hmac_sig(msg), sig)
+    if ok and nonce is not None:
+        _dl_session_touch(nonce)
+    return ok
 
 
 # /api/zip-raw 只给本机 ffmpeg/ffprobe 内部使用。老版只拦「非 127.0.0.1」，
@@ -388,9 +467,35 @@ INTERNAL_TOKEN = secrets.token_urlsafe(24)
 # 客户端版本信息（EXE / APK 自动更新用）
 #   版本号写在 state 里的 tools/version.json，大小与 sha256 每次现场算，
 #   保证客户端拿到的一定是当前磁盘上的真实文件。
+#
+#   FR-SEC-02（规格 §4.E）：v2 起 /api/tool-version 同时返回一份**签名清单**：
+#     manifest = { payload_b64, sig_b64 } —— payload 是规范 JSON 的 base64，
+#     包含 windows/android 的 version/size/sha256/url + manifest_version + expires；
+#     sig 是服务端私钥（site/update_key.json，gitignore 已排除）对 payload 的
+#     RSA-SHA256 签名。客户端内嵌公钥验签（windows/UpdatePubkey.cs），
+#     拿不到可信签名就不应用更新 —— 先验签 → 再落盘 → 再应用。
+#     manifest_version 单调递增（版本发布时人工递增，防回滚）；expires 防冻结。
 # --------------------------------------------------------------------------
 TOOL_VERSION_FILE = os.path.join(TOOLS_DIR, "version.json")
+UPDATE_KEY_PATH = os.path.join(BASE_DIR, "update_key.json")   # 私钥，不入库不外发
+UPDATE_MANIFEST_TTL = 24 * 3600                                # 清单有效期（防冻结）
 _TOOL_VERSION_CACHE = {"at": 0, "data": {}}
+_UPDATE_KEY_CACHE = {"at": 0.0, "key": None}
+
+
+def _update_key():
+    """加载签名私钥；缓存 30 秒，不存在/损坏 → None（无签名模式，旧客户端照旧可用）。"""
+    now = time.time()
+    if now - _UPDATE_KEY_CACHE["at"] < 30:
+        return _UPDATE_KEY_CACHE["key"]
+    key = None
+    if os.path.exists(UPDATE_KEY_PATH):
+        key = updatesig.load_key(UPDATE_KEY_PATH)
+        if key is None or "d" not in (key or {}):
+            key = None
+    _UPDATE_KEY_CACHE["at"] = now
+    _UPDATE_KEY_CACHE["key"] = key
+    return key
 
 
 def _sha256_of(path):
@@ -431,6 +536,33 @@ def tool_version_info():
         meta["url"] = "/static/tools/" + quote(fname)
         meta.setdefault("version", "0.0")
         out[key] = meta
+
+    # ── 签名清单（FR-SEC-02）：payload 与 sig 都在此拼装 ──
+    try:
+        manifest_version = int(declared.get("manifest_version", 0))
+    except (TypeError, ValueError):
+        manifest_version = 0
+    payload_obj = {
+        "manifest_version": manifest_version,
+        "expires": int(time.time()) + UPDATE_MANIFEST_TTL,
+        "windows": {k: out["windows"].get(k) for k in ("version", "size", "sha256", "url")},
+        "android": {k: out["android"].get(k) for k in ("version", "size", "sha256", "url")},
+    }
+    payload_bytes = json.dumps(payload_obj, ensure_ascii=False,
+                               sort_keys=True, separators=(",", ":")).encode("utf-8")
+    key = _update_key()
+    if key:
+        out["manifest"] = {
+            "payload": base64.b64encode(payload_bytes).decode("ascii"),
+            "sig": updatesig.sign_manifest(key, payload_bytes),
+            "alg": "rsasha256-pkcs1v1_5",
+        }
+    else:
+        # 无私钥（默认部署）时不给 manifest 字段：老客户端不受影响，
+        # 新客户端看到无签名 → 报「清单未签名」且不自动更新（NFR-2 安全默认）
+        out["manifest"] = {"payload": base64.b64encode(payload_bytes).decode("ascii"),
+                            "sig": None, "alg": "rsasha256-pkcs1v1_5"}
+
     _TOOL_VERSION_CACHE["at"] = now
     _TOOL_VERSION_CACHE["data"] = out
     return out
@@ -2269,9 +2401,37 @@ class Handler(BaseHTTPRequestHandler):
             return True
         return False
 
+    def _etag_of(self, size, mtime_or_crc):
+        """强 ETag：下载文件用 (mtime,size)，zip 条目用 (crc,size)。
+        RFC 7232/7233：If-None-Match 匹配 → 304；If-Range 不匹配 → 忽略 Range 回全量。"""
+        return '"wxts-%x-%x"' % (int(mtime_or_crc) & 0xFFFFFFFF, int(size))
+
+    def _cond304(self, etag):
+        inm = self.headers.get("If-None-Match", "")
+        if not inm:
+            return False
+        for cand in inm.split(","):
+            v = cand.strip()
+            if v.startswith("W/"):
+                v = v[2:]
+            if v == etag or v == "*":
+                return True
+        return False
+
+    def _if_range_ok(self, etag):
+        ir = self.headers.get("If-Range", "").strip()
+        if not ir:
+            return True
+        if ir.startswith('"') or ir.startswith("W/"):
+            v = ir[2:] if ir.startswith("W/") else ir
+            return v.strip() == etag
+        # HTTP-date 形式：拿不准就不忽略 Range（保守，交给客户端的 If-Range 语义自己判）
+        return True
+
     def send_file(self, path, download_name=None):
         try:
             size = os.path.getsize(path)
+            mtime = int(os.path.getmtime(path))
             fp = open(path, "rb")
         except OSError:
             self.send_error(404, "File not found")
@@ -2282,6 +2442,16 @@ class Handler(BaseHTTPRequestHandler):
             content_type += "; charset=utf-8"
         if path.endswith(".mp4"):
             content_type = "video/mp4"
+
+        etag = self._etag_of(size, mtime)
+        if self._cond304(etag):
+            # FR-SRV-04 / FR-UX-03：资源未变 → 304，客户端可据此跳过重复下载
+            fp.close()
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
 
         range_header = self.headers.get("Range", "")
         try:
@@ -2295,12 +2465,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         except _RangeInvalid:
             start, end, partial = 0, size - 1, False
+        if partial and not self._if_range_ok(etag):
+            # FR-SRV-04：If-Range 基线不匹配 → 忽略 Range，整份重发（不拼接新旧字节）
+            start, end, partial = 0, size - 1, False
         length = max(0, end - start + 1)
 
         self.send_response(206 if partial else 200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(length))
         self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", etag)
         if partial:
             self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
         if download_name:
@@ -2374,6 +2548,19 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         size = info.file_size
+        # FR-SRV-04：zip 条目用 (CRC32, size) 做强 ETag —— 不需要读盘，条目内容变则 CRC 变
+        etag = self._etag_of(size, info.CRC)
+        if self._cond304(etag):
+            try:
+                zf.close()
+            except Exception:
+                pass
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
         try:
             start, end, partial = parse_range(self.headers.get("Range", ""), size)
         except _RangeUnsat:
@@ -2388,6 +2575,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         except _RangeInvalid:
             start, end, partial = 0, size - 1, False
+        if partial and not self._if_range_ok(etag):
+            # FR-SRV-04：If-Range 不匹配 → 整条目重发，不拼接新旧字节
+            start, end, partial = 0, size - 1, False
         length = max(0, end - start + 1)
 
         kind = preview_kind(entry)
@@ -2400,6 +2590,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(length))
         self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", etag)
         if partial:
             self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
         if attachment:

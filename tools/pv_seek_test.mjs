@@ -10,6 +10,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { ck, exitIfFailed } from "./assert.mjs";
 
 const CHROME = process.env.CHROME_PATH || "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
 const PORT = Number(process.env.CDP_PORT || 9333);
@@ -223,7 +224,7 @@ async function main() {
   const t1 = await evaluate(`document.querySelector('.pv-stream video').currentTime`);
   await sleep(3000);
   const t2 = await evaluate(`document.querySelector('.pv-stream video').currentTime`);
-  console.log("播放推进:", t1.toFixed(2), "->", t2.toFixed(2), (t2 > t1 ? "✓ 在走" : "✗ 卡住"));
+  ck(t2 > t1, "播放推进: " + t1.toFixed(2) + " -> " + t2.toFixed(2) + "（在走）");
 
   // 场景二：暂停之后拖动，应该定位过去但保持暂停
   const pausedCase = await evaluate(`(function(){
@@ -246,8 +247,7 @@ async function main() {
     return { paused: v.paused, label: document.querySelector('.pv-ctl-time').textContent,
              note: (document.querySelector('.pv-stream-note')||{}).textContent||null };
   })()`);
-  console.log("暂停时拖动:", JSON.stringify(pausedCase), "->", JSON.stringify(afterPausedDrag),
-    (afterPausedDrag.paused ? "✓ 仍暂停" : "✗ 自己播起来了"));
+  ck(afterPausedDrag.paused, "暂停时拖动: " + JSON.stringify(pausedCase) + " -> " + JSON.stringify(afterPausedDrag) + "（仍暂停）");
   console.log("截图5:", await shot("5-paused-seek"));
 
   // 点播放键应该放起来
@@ -257,7 +257,7 @@ async function main() {
     var v=document.querySelector('.pv-stream video');
     return { paused: v.paused, curTime: Math.round(v.currentTime*100)/100, label: document.querySelector('.pv-ctl-time').textContent };
   })()`);
-  console.log("点播放后:", JSON.stringify(afterPlay), (afterPlay.paused ? "✗ 没放" : "✓ 在放"));
+  ck(!afterPlay.paused, "点播放后: " + JSON.stringify(afterPlay) + "（在放）");
   console.log("截图6:", await shot("6-play-again"));
   console.log("截图4:", await shot("4-later"));
 
@@ -270,6 +270,7 @@ async function main() {
   ws.close();
   try { chrome.kill(); } catch {}
   console.log("截图目录:", shots);
+  exitIfFailed("pv_seek_test");
 }
 
 main().catch(e => { console.error("FAIL:", e.message); process.exit(1); });

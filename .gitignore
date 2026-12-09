@@ -7,6 +7,8 @@ config.json
 access-tokens.json
 blacklist.json
 statements.json
+update_key.json
+tools/bench.bin
 
 # 构建产物
 *.exe
@@ -28,3 +30,4 @@ banner.png
 # 系统
 .DS_Store
 Thumbs.db
+site/static/

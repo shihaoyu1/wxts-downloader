@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
 
 jobs:
-  # ── 文件站（Python 后端 + 原生前端）：语法检查 + 真实启动冒烟 ──
+  # ── 文件站（Python 后端 + 原生前端）：语法检查 + 启动冒烟 + 深度一致性 ──
   site:
-    name: 站点 · Python 语法 + 启动冒烟 + JS 语法
+    name: 站点 · 语法 + 冒烟 + 一致性（签名直链/会话/ETag/bench 双模式）
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -69,18 +69,43 @@ jobs:
           kill $SRV_PID
           echo "SMOKE OK"
 
-  # ── Windows 下载器：用系统自带 .NET Framework csc 编译（与 README 同款流程）──
+      - name: 深度一致性测试（FR-SRV-01/02/04 + FR-SEC-02 + FR-QA-01/03）
+        run: |
+          # 断言失败 → 退出码非 0（FR-QA-03 纪律）：
+          #   直链三段式签名/篡改 403/名字绑定、会话宽限（过期+活跃会话仍放行）、
+          #   ETag/If-Range/If-None-Match(304)、tool-version RSA 签名清单 + 篡改拒绝、
+          #   bench 双限速模式 X-Limit-Mode 如实标注
+          python tools/site_conformance_test.py 8170
+
+  # ── Windows 下载器：系统自带 .NET Framework csc 编译 + 更新验签链 E2E ──
   windows-exe:
-    name: Windows · csc 编译多线程下载器
+    name: Windows · csc 编译 + 签名更新链端到端
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
-      - name: 编译（README 同款参数，banner 用仓库内副本；cmd 原生语法，避开 pwsh 参数解析差异）
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 生成测试签名密钥对（公钥注入客户端源码，私钥留给本步签名清单）
+        run: |
+          # 覆盖 windows/UpdatePubkey.cs 为本 runner 的测试公钥；
+          # 发布方自己跑同一命令即可换上长期密钥（私钥写入 site/update_key.json，gitignore 排除）
+          python tools/make_update_key.py
+          if (-not (Test-Path windows/UpdatePubkey.cs)) { throw "UpdatePubkey.cs missing" }
+          if (-not (Test-Path site/update_key.json)) { throw "site/update_key.json missing" }
+        shell: pwsh
+
+      - name: 编译（README 同款参数 + DPI manifest + 验签公钥源；cmd 原生语法）
         shell: cmd
         run: >-
-          C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:anycpu /out:WxtsDownloader-win.exe /win32icon:windows\app.ico /resource:android\res\drawable\banner.jpg,WxtsBanner /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll windows\MultiDownloaderGui.cs
+          C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:anycpu /out:WxtsDownloader-win.exe /win32icon:windows\app.ico /win32manifest:windows\app.manifest /resource:android\res\drawable\banner.jpg,WxtsBanner /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll windows\MultiDownloaderGui.cs windows\UpdatePubkey.cs
+
+      - name: app.config 就位（PerMonitorV2 的 .NET Framework 4.7+ 开关）
+        shell: cmd
+        run: copy windows\app.config WxtsDownloader-win.exe.config
 
       - name: 校验产物
         shell: pwsh
@@ -89,10 +114,29 @@ jobs:
           Write-Output ("EXE size: " + $exe.Length)
           if ($exe.Length -lt 200KB) { throw "exe suspiciously small: $($exe.Length)" }
 
+      - name: 更新验签链端到端（FR-SEC-02：先验签 → 再落盘 → 再应用）
+        shell: pwsh
+        run: |
+          # 1) 正常清单：签名与编译进去的公钥匹配 → --check-manifest 退出码 0
+          python tools/make_test_manifest.py site/update_key.json manifest.json 5
+          & .\WxtsDownloader-win.exe --check-manifest manifest.json 4
+          if ($LASTEXITCODE -ne 0) { throw "good manifest should pass, got $LASTEXITCODE" }
+          # 2) 篡改清单（版本号被换，签名保持旧值）→ 退出码 2
+          python tools/make_test_manifest.py site/update_key.json manifest-bad.json 5 --tamper
+          & .\WxtsDownloader-win.exe --check-manifest manifest-bad.json 4
+          if ($LASTEXITCODE -ne 2) { throw "tampered manifest must exit 2, got $LASTEXITCODE" }
+          # 3) 防回滚：manifest_version 3 低于 floor 4 → 退出码 2
+          python tools/make_test_manifest.py site/update_key.json manifest-old.json 3
+          & .\WxtsDownloader-win.exe --check-manifest manifest-old.json 4
+          if ($LASTEXITCODE -ne 2) { throw "rollback manifest must exit 2, got $LASTEXITCODE" }
+          Write-Output "UPDATE CHAIN E2E OK (verify / tamper-reject / anti-rollback)"
+
       - uses: actions/upload-artifact@v4
         with:
           name: WxtsDownloader-windows-exe
-          path: WxtsDownloader-win.exe
+          path: |
+            WxtsDownloader-win.exe
+            WxtsDownloader-win.exe.config
 
   # ── Android 下载器：真 SDK（aapt2 + javac + d8 + apksigner）完整打包 APK ──
   android-apk:

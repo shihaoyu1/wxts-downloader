@@ -19,6 +19,17 @@
 2. **断点续传**：任何一块失败，从已下到的字节位置重新发 `Range`，不重下整块
 3. **多源**：链接框里每行贴一个镜像，所有连接在多个源之间轮换；某个源连续失败 3 次自动绕开
 
+2.11 版起，下载引擎补上了一条**可恢复、可校验、可安全升级**的端到端链路：
+
+- **跨会话续传**：进度落在 `<文件>.part` + `<文件>.wxts.json` 控制文件里（已完成的字节区间表，原子写盘）。中途关机/退出，下次重新开始**只重取未完成的区间**，不从零来
+- **If-Range 绑定**：每个 `Range` 请求都带资源 ETag；服务器资源变了（ETag/总长不符）会**整体作废重来**，绝不把新旧字节拼在一起
+- **三级校验**：同目录有 `.sha256` / `sha256sums.txt` 旁挂 → 强校验；没有 → 自洽校验（覆盖断言 + 大小断言 + 记录 SHA-256）；都没有就明说 `unverified`，**绝不显示「校验通过」**
+- **完成三重断言**：块表覆盖 `[0,total)` 无空洞 + 磁盘字节相等 + 校验通过，三者都过才把 `.part` 原子改名成最终文件
+- **下载事件 hook**：`settings.ini` 里写 `on_download_complete=…`（占位符 `{file}` `{url}` `{task}` `{dir}`），完成/失败/开始/停止都会执行本地命令
+- **结构化自检**：`下载器.exe --probe <链接>` 输出 JSON（大小/Range 支持/建议线程/文件名来源/ETag），退出码 0/2，可脚本化
+- **ETag 侧车**：下载完成后写 `<文件>.wxts.etag`；同一文件再遇到 `304 Not Modified` 直接跳过重复下载
+- **签名更新链**：`/api/tool-version` 返回 RSA-SHA256 签名清单（版本+大小+sha256+防回滚版本号）；客户端内嵌公钥**先验签、再落盘、再原子替换**，旧版本留 `.previous` 槽位可回退
+
 还顺带解决了几个容易踩的坑：
 
 - .NET `HttpWebRequest` 默认**同一主机只并发 2 条连接**（`DefaultConnectionLimit = 2`），界面上选 32 线程实际只有 2 条在跑
@@ -63,21 +74,29 @@ node tools/pv_seek_test.mjs <访问令牌> <压缩包名> <视频条目名> 0.55
 ```
 
 它会依次检查：进度条拿到总时长 → 拖到 55% → 起播并持续往后走 → 暂停后拖动仍然暂停 → 点播放能接着放。
-## 实测
+## 实测（双限速模型，FR-QA-01）
 
-测试环境：自带限速服务器（`tools/bench_server.py`），单个镜像整体限速 1.5 MB/s，每个连接速度在 80~360 KB/s 之间随机抖动，文件 64 MB。
+`tools/bench_server.py` 现在有两种**独立**模式，跑分必须标注用的是哪一种：
 
-| 场景 | 耗时 | 平均速度 |
-|---|---|---|
-| 固定分段（老算法） | 47.7 s | 1.34 MB/s |
-| 共享块队列（单源） | 22.1 s | 2.89 MB/s |
-| 共享块队列 + 双镜像 | 22.8 s | 2.80 MB/s（两个源各 1.5MB/s 上限，合计翻倍） |
+- `--limit-mode=global`：全局令牌桶，模拟「按 IP / 单出口整体限速」—— 多线程只能在这个总闸门里抢
+- `--limit-mode=per-connection`：每连接独立限速（80~360 KB/s 随机抖动），模拟「单连接被限速 / 多链路」—— **这才是做多源/多连接加速对比的唯一合法模式**
+
+| 模式 | 场景 | 耗时 | 平均速度 |
+|---|---|---|---|
+| per-connection | 固定分段（老算法） | 47.7 s | 1.34 MB/s |
+| per-connection | 共享块队列（单源） | 22.1 s | 2.89 MB/s |
+| global（1.5 MB/s 总闸门） | 共享块队列（单源） | 22.1 s | 2.89 MB/s |
+| per-connection | 共享块队列 + 双镜像 | 22.8 s | 2.80 MB/s |
+
+> 口径说明：上表「global 模式 22.1 s」为**未在双模式基准下复现过的历史观测**（旧版 bench 只有一种混合模型），
+> 仅作参考不作基线，不进 Release Notes。多源加速结论只在 `per-connection` 模式下有效 ——
+> 在按 IP 整体限速下开多线程不会更快，这是物理上限（见「已知限制」）。
 
 复现：
 
 ```bash
-python tools/bench_server.py 8077     # 另开一个窗口跑 8078 当第二个镜像
-python tools/bench_server.py 8078
+python tools/bench_server.py 8077 1.5 --limit-mode=per-connection
+python tools/bench_server.py 8078 1.5 --limit-mode=per-connection   # 第二个镜像
 # C# 对比程序
 csc /target:exe /out:bench.exe tools/bench.cs && bench.exe http://127.0.0.1:8077/file.bin 16 old
 csc /target:exe /out:bench2.exe tools/bench2.cs && bench2.exe 16 http://127.0.0.1:8077/file.bin http://127.0.0.1:8078/file.bin
@@ -99,12 +118,15 @@ tools/     bench_server.py（限速测试服务器）、bench*.cs、make_icon.py
 ```bat
 csc /target:winexe /platform:anycpu /out:多线程下载器.exe ^
     /win32icon:windows\app.ico ^
-    /resource:tools\banner.jpg,WxtsBanner ^
+    /win32manifest:windows\app.manifest ^
+    /resource:android\res\drawable\banner.jpg,WxtsBanner ^
     /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll ^
-    windows\MultiDownloaderGui.cs
+    windows\MultiDownloaderGui.cs windows\UpdatePubkey.cs
+copy windows\app.config 多线程下载器.exe.config
 ```
 
-> `banner.jpg` 那行别漏：窗口顶部的横幅是编译时嵌进去的资源（`WxtsBanner`），漏掉编译出来的 exe 顶部就是空白（体积也会从约 282 KB 掉到 212 KB）。
+> `banner.jpg` 那行别漏：窗口顶部的横幅是编译时嵌进去的资源（`WxtsBanner`），漏掉编译出来的 exe 顶部就是空白。
+> `app.manifest`（PerMonitorV2 高 DPI）与 `app.config`（.NET Framework 4.7+ 的 WinForms DPI 开关）配套使用；`UpdatePubkey.cs` 是更新验签公钥（由 `tools/make_update_key.py` 生成）。
 
 **Android**（需要 Android SDK build-tools 与 JDK）：
 
@@ -124,9 +146,11 @@ python site/server.py --port 8000
 
 ## 已知限制
 
-- 单源且对方按 IP 整体限速时，任何客户端都无法突破 —— 这是物理上限，加线程只会更快被拉黑
+- 单源且对方按 IP 整体限速时，任何客户端都无法突破 —— 这是物理上限，加线程只会更快被拉黑（所以多源加速实验只在 `per-connection` 限速模式下做，见上）
 - Windows 版依赖 .NET Framework 4.x；安卓版最低 API 24
 - 多源要求各镜像**文件大小完全一致**，否则自动忽略
+- 安卓端更新走「下载完整 APK → 系统安装器」，不做运行时二进制热补丁（APK 完整性由系统校验）
+- 服务端未配置 `update_key.json` 私钥时，客户端会提示「清单未签名」并拒绝自动更新（安全默认，不降级）
 
 ---
 
@@ -143,3 +167,5 @@ python site/server.py --port 8000
 5. **使用风险自负**：本站与软件按「现状」提供，不对可用性、安全性作任何担保。
 
 如有冒犯，还请见谅 —— 我们只是单纯喜欢这个企划。
+
+许可与资产边界详见 [NOTICE](NOTICE) 与 [THIRD_PARTY.md](THIRD_PARTY.md)。

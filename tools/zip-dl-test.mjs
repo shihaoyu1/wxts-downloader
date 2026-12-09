@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { ck, exitIfFailed } from "./assert.mjs";
 
 const CHROME = process.env.CHROME_PATH || "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
 const PORT = Number(process.env.CDP_PORT || 9335);
@@ -151,7 +152,7 @@ const expect = await evaluate(`(async function(){
   return it ? { name: it.name, size: it.size } : null;
 })()`);
 console.log("站点给的条目大小:", JSON.stringify(expect));
-console.log(got1.name && expect && got1.size === expect.size ? "✓ 文件大小与压缩包内一致" : "✗ 大小不一致");
+ck(got1.name && expect && got1.size === expect.size, "文件大小与压缩包内一致: " + (got1 ? got1.size : "?") + " vs " + (expect ? expect.size : "?"));
 
 // ---- 场景2：选中一行后点顶部「下载选中文件」 ----
 if (NEEDLE2) {
@@ -207,3 +208,5 @@ console.log("弹窗:", JSON.stringify(dialogs));
 ws.close();
 try { chrome.kill(); } catch {}
 console.log("目录:", dlDir);
+
+exitIfFailed("zip-dl-test");
