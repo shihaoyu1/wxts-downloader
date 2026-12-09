@@ -1313,9 +1313,10 @@
       pvStreamPreview(stage, zipName, entry);
     } else if (kind === "video" || kind === "audio") {
       var big = kind === "video" && Number(entry.size) > 300 * 1024 * 1024;
-      var ui = pvMediaShell(stage, big
+      var encHint = pidq ? "<br>加密包首次预览要先解密一份，稍等几秒…" : "";
+      var ui = pvMediaShell(stage, (big
         ? "这个视频很大，只转前 60 秒做预览<br>首次要转码，可能要几十秒…"
-        : "正在准备预览…<br>首次要转码，通常几秒到几十秒");
+        : "正在准备预览…<br>首次要转码，通常几秒到几十秒") + encHint);
       // 转码/读取都在服务端做，fetch 会一直等到第一个字节；这期间上面的提示要留住
       pvFetchBlob(mediaUrl, ui).then(function (blob) {
         if (!stage.isConnected) return;

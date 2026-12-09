@@ -806,7 +806,140 @@ def preview_cache_file(zip_name, entry, kind):
     return os.path.join(PREVIEW_CACHE_DIR, key + ext)
 
 
-def build_preview(zip_name, entry, kind):
+DECRYPT_CACHE_DIR = os.path.join(PREVIEW_CACHE_DIR, "decrypted")
+_DECRYPT_LOCKS = {}
+_DECRYPT_LOCK = threading.Lock()
+
+
+def _seven_zip_path():
+    """找 7z.exe：解密快的唯一办法（Python 的 ZipCrypto 是逐字节解，慢一个数量级）"""
+    cands = [os.environ.get("NB_7Z", "").strip(),
+             r"C:\Program Files\7-Zip\7z.exe",
+             r"C:\Program Files (x86)\7-Zip\7z.exe"]
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    try:
+        w = shutil.which("7z")
+        if w:
+            return w
+    except Exception:
+        pass
+    return None
+
+
+def _decrypt_with_7z(zfull, entry, pwd, tmp):
+    """用 7z 原生解密（快）；密码只能走 -p 参数，单用户机器上可以接受"""
+    seven = _seven_zip_path()
+    if not seven:
+        return False
+    pwd_s = pwd.decode("utf-8", "replace") if isinstance(pwd, (bytes, bytearray)) else str(pwd)
+    try:
+        with open(tmp, "wb") as fh:
+            proc = subprocess.run([seven, "e", "-so", "-y", "-p" + pwd_s, zfull, entry],
+                                  stdout=fh, stderr=subprocess.PIPE, timeout=1800)
+        return proc.returncode == 0 and os.path.isfile(tmp) and os.path.getsize(tmp) > 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+def decrypted_entry_path(zip_name, entry, pwd):
+    """把加密条目解密成一份本地缓存文件，返回路径（非加密条目返回 None）。
+
+    加密的音视频没法让 ffmpeg 直接读 zip（它不会解密），所以先落一份到
+    preview-cache/decrypted/，之后转码、拖动、下载都读这份文件。
+    """
+    zfull = safe_zip_path(zip_name)
+    if not zfull or not entry:
+        return None
+    with open_zip(zfull) as zf:
+        info = zf.getinfo(entry)
+        if not (info.flag_bits & 0x1):
+            return None
+        size = info.file_size
+    if not pwd:
+        raise ValueError("这个文件是加密的，需要先输入密码")
+    st = os.stat(zfull)
+    raw = "dec|%s|%s|%d|%d|%d" % (zip_name, entry, size, int(st.st_mtime), int(st.st_size))
+    key = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:24]
+    ext = os.path.splitext(entry)[1].lower()[:8]
+    os.makedirs(DECRYPT_CACHE_DIR, exist_ok=True)
+    out = os.path.join(DECRYPT_CACHE_DIR, key + ext)
+    if os.path.isfile(out) and os.path.getsize(out) == size:
+        return out
+    with _DECRYPT_LOCK:
+        lock = _DECRYPT_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        if os.path.isfile(out) and os.path.getsize(out) == size:
+            return out
+        tmp = out + ".part-%s" % uuid.uuid4().hex[:8]
+        try:
+            used_7z = _decrypt_with_7z(zfull, entry, pwd, tmp)
+            if used_7z and os.path.getsize(tmp) == size:
+                os.replace(tmp, out)
+                print("  解密缓存：%s（7z，%s）" % (entry, human_size(size)))
+                return out
+            if os.path.isfile(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            print("  解密缓存：%s（Python 逐字节解，%s，会慢一些）" % (entry, human_size(size)))
+            with open_zip(zfull) as zf:
+                info = zf.getinfo(entry)
+                with zip_open_member(zf, info, pwd) as src, open(tmp, "wb") as dst:
+                    while True:
+                        chunk = src.read(1 << 20)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+            if os.path.getsize(tmp) != size:
+                raise ValueError("解密后的文件和压缩包里记录的大小不一致")
+            os.replace(tmp, out)
+        finally:
+            if os.path.isfile(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+    return out
+
+
+def prune_decrypted(max_age_hours=24, max_gb=8):
+    """解密缓存别无限长：超龄或超量的删掉"""
+    removed = 0
+    try:
+        if not os.path.isdir(DECRYPT_CACHE_DIR):
+            return 0
+        now = time.time()
+        files = [os.path.join(DECRYPT_CACHE_DIR, n) for n in os.listdir(DECRYPT_CACHE_DIR)]
+        files = [p for p in files if os.path.isfile(p)]
+        for p in files:
+            try:
+                if now - os.path.getmtime(p) > max_age_hours * 3600:
+                    os.remove(p)
+                    removed += 1
+            except OSError:
+                pass
+        files = [p for p in files if os.path.isfile(p)]
+        total = sum(os.path.getsize(p) for p in files if os.path.isfile(p))
+        limit = max_gb * 1024 * 1024 * 1024
+        if total > limit:
+            for p in sorted(files, key=os.path.getmtime):
+                if total <= limit * 0.8:
+                    break
+                try:
+                    sz = os.path.getsize(p)
+                    os.remove(p)
+                    total -= sz
+                    removed += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return removed
+
+
+def build_preview(zip_name, entry, kind, pwd=None, src_path=None):
     """生成（或复用）降质预览文件，返回本地路径；失败抛异常。"""
     out = preview_cache_file(zip_name, entry, kind)
     if not out:
@@ -837,12 +970,15 @@ def build_preview(zip_name, entry, kind):
         if kind == "image":
             # 图片必须先落地才方便 Pillow 处理
             tmp = os.path.join(TMP_DIR, "pv_%s.bin" % key)
-            with zipfile.ZipFile(full) as zf:
-                info = zf.getinfo(entry)
-                if info.file_size > PREVIEW_SRC_MAX:
-                    raise ValueError("图片太大，请直接下载")
-                with zf.open(info) as src, open(tmp, "wb") as dst:
-                    shutil.copyfileobj(src, dst, 1 << 20)
+            if src_path and os.path.isfile(src_path):
+                shutil.copyfile(src_path, tmp)
+            else:
+                with open_zip(full) as zf:
+                    info = zf.getinfo(entry)
+                    if info.file_size > PREVIEW_SRC_MAX:
+                        raise ValueError("图片太大，请直接下载")
+                    with zip_open_member(zf, info, pwd) as src, open(tmp, "wb") as dst:
+                        shutil.copyfileobj(src, dst, 1 << 20)
             from PIL import Image
             with Image.open(tmp) as im:
                 im = im.convert("RGB")
@@ -855,13 +991,18 @@ def build_preview(zip_name, entry, kind):
 
         # 视频/音频：直接把压缩包里的流喂给 ffmpeg（管道），不落盘。
         # 超大文件（比如 2.4GB 的 mp4）只转前 CLIP_SECONDS 秒，否则既慢又占地方。
-        with zipfile.ZipFile(full) as zf:
-            info = zf.getinfo(entry)
-            src_size = info.file_size
+        if src_path and os.path.isfile(src_path):
+            src_size = os.path.getsize(src_path)
+            input_args = ["-i", src_path]
+        else:
+            with open_zip(full) as zf:
+                info = zf.getinfo(entry)
+                src_size = info.file_size
+            input_args = ["-i", "pipe:0"]
         clipped = src_size > PREVIEW_SRC_MAX
         ff = _ffmpeg_path()
         if kind == "video":
-            cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", "pipe:0"]
+            cmd = [ff, "-y", "-hide_banner", "-loglevel", "error"] + input_args
             if clipped:
                 cmd += ["-t", str(PREVIEW_CLIP_SECONDS)]
             cmd += ["-vf", "scale=-2:480,fps=24",
@@ -872,30 +1013,34 @@ def build_preview(zip_name, entry, kind):
                     "-movflags", "+faststart", out]
             timeout = 420
         else:
-            cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+            cmd = [ff, "-y", "-hide_banner", "-loglevel", "error"] + input_args + [
                    "-c:a", "libmp3lame", "-b:a", "96k"]
             if clipped:
                 cmd += ["-t", str(PREVIEW_CLIP_SECONDS)]
             cmd += [out]
             timeout = 240
 
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        try:
-            with zipfile.ZipFile(full) as zf:
-                with zf.open(zf.getinfo(entry)) as src:
-                    while True:
-                        chunk = src.read(1 << 20)
-                        if not chunk:
-                            break
-                        proc.stdin.write(chunk)
-        except (BrokenPipeError, OSError):
-            pass          # ffmpeg 达到 -t 时限会提前关管道，正常
-        finally:
+        if src_path and os.path.isfile(src_path):
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        else:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             try:
-                proc.stdin.close()
-            except Exception:
-                pass
+                with open_zip(full) as zf:
+                    with zip_open_member(zf, zf.getinfo(entry), pwd) as src:
+                        while True:
+                            chunk = src.read(1 << 20)
+                            if not chunk:
+                                break
+                            proc.stdin.write(chunk)
+            except (BrokenPipeError, OSError):
+                pass          # ffmpeg 达到 -t 时限会提前关管道，正常
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
         try:
             err = proc.communicate(timeout=timeout)[1]
         except subprocess.TimeoutExpired:
@@ -982,7 +1127,7 @@ def _run_full_preview(zip_name, entry, out, job):
     ff = _ffmpeg_path()
     full = safe_zip_path(zip_name)
     try:
-        with zipfile.ZipFile(full) as zf:
+        with open_zip(full) as zf:
             info = zf.getinfo(entry)
             total = max(1, info.file_size)
             cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
@@ -1029,7 +1174,7 @@ def _run_full_preview(zip_name, entry, out, job):
 _DURATION_CACHE = {}
 
 
-def probe_video_duration(zip_name, entry, port):
+def probe_video_duration(zip_name, entry, port, src_path=None):
     """整片时长（秒）：用 ffprobe 读本机 /api/zip-raw，结果按缓存 key 记住。"""
     key = _full_key(zip_name, entry) or ""
     if key and key in _DURATION_CACHE:
@@ -1041,9 +1186,10 @@ def probe_video_duration(zip_name, entry, port):
     url = "http://127.0.0.1:%d/api/zip-raw?name=%s&entry=%s" % (
         port, quote(zip_name, safe=""), quote(entry, safe=""))
     dur = 0.0
+    target = src_path or url
     try:
         out = subprocess.run([probe, "-v", "error", "-show_entries", "format=duration",
-                              "-of", "default=nw=1:nk=1", url],
+                              "-of", "default=nw=1:nk=1", target],
                              capture_output=True, timeout=40).stdout.decode("utf-8", "replace")
         dur = float(out.strip().splitlines()[0])
     except Exception:
@@ -2323,21 +2469,18 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             if kind not in ("video", "audio", "image"):
                 json_response(self, {"ok": False, "error": "这个类型不支持降质预览"}, 400)
                 return
-            # 加密包里的音视频要转码，得先解密整份到临时文件——太重，这里直接说清楚
-            zfull_m = safe_zip_path(zname)
+            pid = (qsm.get("pid") or [""])[0]
+            pwd = zip_pwd_of(pid, zname)
+            src_path = None
             try:
-                with open_zip(zfull_m) as _zfm:
-                    if _zfm.getinfo(entry).flag_bits & 0x1:
-                        json_response(self, {
-                            "ok": False,
-                            "error": "加密包里的音视频不能在线转码预览，请用「⬇ 下载单个文件」或整包下载",
-                        }, 400)
-                        return
-            except (KeyError, OSError, zipfile.BadZipFile):
-                json_response(self, {"ok": False, "error": "压缩包不存在或已损坏"}, 404)
+                src_path = decrypted_entry_path(zname, entry, pwd)
+            except ValueError as exc:
+                json_response(self, {"ok": False, "error": str(exc)}, 400)
                 return
+            except (KeyError, OSError, zipfile.BadZipFile):
+                src_path = None
             try:
-                fp = build_preview(zname, entry, kind)
+                fp = build_preview(zname, entry, kind, pwd=pwd, src_path=src_path)
             except Exception as exc:
                 json_response(self, {"ok": False, "error": str(exc)}, 500)
                 return
@@ -2408,7 +2551,14 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             qsd = parse_qs(parsed.query)
             zname = (qsd.get("name") or [""])[0]
             entry = (qsd.get("entry") or [""])[0]
-            dur = probe_video_duration(zname, entry, self.server.server_address[1])
+            pid = (qsd.get("pid") or [""])[0]
+            pwd = zip_pwd_of(pid, zname)
+            src_path = None
+            try:
+                src_path = decrypted_entry_path(zname, entry, pwd)
+            except Exception:
+                src_path = None
+            dur = probe_video_duration(zname, entry, self.server.server_address[1], src_path=src_path)
             json_response(self, {"ok": dur > 0, "duration": round(dur, 3)})
             return
         if path == "/api/zip-stream":
@@ -2434,6 +2584,23 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                 start_at = max(0.0, float((qsv.get("t") or ["0"])[0] or 0))
             except ValueError:
                 start_at = 0.0
+            pid = (qsv.get("pid") or [""])[0]
+            pwd = zip_pwd_of(pid, zname)
+            dec_path = None
+            try:
+                with open_zip(zfull) as _zf:
+                    if _zf.getinfo(entry).flag_bits & 0x1:
+                        if not pwd:
+                            json_response(self, {"ok": False, "error": "这个视频在加密包里，先在上面输入密码",
+                                                 "code": "need_password"}, 403)
+                            return
+                        dec_path = decrypted_entry_path(zname, entry, pwd)
+            except (KeyError, OSError, zipfile.BadZipFile):
+                json_response(self, {"ok": False, "error": "压缩包里的条目不存在"}, 404)
+                return
+            except ValueError as exc:
+                json_response(self, {"ok": False, "error": str(exc)}, 400)
+                return
             ff = _ffmpeg_path()
             tail = [ "-vf", "scale=-2:480,fps=24",
                      "-pix_fmt", "yuv420p",
@@ -2443,7 +2610,16 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                      "-movflags", "frag_keyframe+empty_moov+default_base_moof",
                      "-f", "mp4", "pipe:1"]
             stop = {"v": False}
-            if start_at > 0:
+            if dec_path:
+                # 解密后的本地文件：直接用它当输入，seek 又快又准
+                cmd = [ff, "-hide_banner", "-loglevel", "error"]
+                if start_at > 0:
+                    cmd += ["-ss", "%.3f" % start_at]
+                cmd += ["-i", dec_path] + tail
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        bufsize=0)
+            elif start_at > 0:
                 port = self.server.server_address[1]
                 raw_url = "http://127.0.0.1:%d/api/zip-raw?name=%s&entry=%s" % (
                     port, quote(zname, safe=""), quote(entry, safe=""))
@@ -2533,6 +2709,19 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                 except Exception:
                     pass
                 json_response(self, {"ok": False, "error": "解密失败：%s" % exc, "code": "need_password"}, 400)
+                return
+            if info.flag_bits & 0x1:
+                # 加密条目：解密成缓存文件再发，Range 直接走文件，比在 zip 流里 seek 快得多
+                try:
+                    zf.close()
+                except Exception:
+                    pass
+                try:
+                    dec = decrypted_entry_path(zname, entry, pwd)
+                except ValueError as exc:
+                    json_response(self, {"ok": False, "error": str(exc)}, 400)
+                    return
+                self.send_file(dec, download_name=entry.rsplit("/", 1)[-1])
                 return
             size = info.file_size
             if size > PREVIEW_MAX_BYTES:
@@ -3482,6 +3671,7 @@ def main():
         while True:
             try:
                 security.prune_logs(max_rows=20000, days=30)
+                prune_decrypted(max_age_hours=24, max_gb=8)
             except Exception:
                 pass
             time.sleep(6 * 3600)
