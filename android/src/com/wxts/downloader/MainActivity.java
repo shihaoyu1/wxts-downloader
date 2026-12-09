@@ -17,6 +17,13 @@ import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.text.TextUtils;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.content.Context;
+import android.os.StatFs;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.FrameLayout;
@@ -44,6 +51,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLDecoder;
 import java.security.SecureRandom;
+import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -59,7 +67,7 @@ import javax.net.ssl.X509TrustManager;
 
 /* JADX INFO: loaded from: classes.dex */
 public class MainActivity extends Activity {
-    public static final String AppVersion = "2.8.1";
+    public static final String AppVersion = "2.9";
     private static final int REQ_PICK_DIR = 1001;
     private static final int DEFAULT_THREADS = 16;
     /** 可选连接数：普通 / 极限 / 过载 */
@@ -74,6 +82,11 @@ public class MainActivity extends Activity {
     };
     private int threads = DEFAULT_THREADS;
     private ProgressBar bar;
+    private ProgressBar verifyBar;      // 第二条：校验进度
+    private TextView verifyLabel;
+    private SpeedChartView chart;       // 网络速度 + 磁盘剩余 的实时折线
+    private long lastSampleBytes;
+    private long lastSampleAt;
     private ScrollView logScroll;
     private TextView logText;
     private SharedPreferences prefs;
@@ -303,6 +316,22 @@ public class MainActivity extends Activity {
         this.bar.setMax(1000);
         this.bar.setProgress(0);
         body.addView(this.bar, lp(0, dp(16), 12));
+
+        // 第二条进度：校验（下完读一遍文件算 MD5）
+        this.verifyLabel = new TextView(this);
+        this.verifyLabel.setText("校验：等待下载完成");
+        this.verifyLabel.setTextColor(0xFFA791C8);
+        this.verifyLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        body.addView(this.verifyLabel, lp(0, 0, 6));
+        this.verifyBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        this.verifyBar.setMax(1000);
+        this.verifyBar.setProgress(0);
+        body.addView(this.verifyBar, lp(0, dp(10), 4));
+
+        // 实时折线：网络下载速度 + 磁盘剩余空间
+        this.chart = new SpeedChartView(this);
+        body.addView(this.chart, lp(0, dp(56), 8));
+
         this.statusText = new TextView(this);
         this.statusText.setText("等待开始");
         this.statusText.setTextColor(0xFFCFB9E8);
@@ -362,6 +391,17 @@ public class MainActivity extends Activity {
         });
         refreshSaveLabel();
         setContentView(root);
+        // Android 6~9：老版本靠 WRITE_EXTERNAL_STORAGE 写公共下载目录，targetSdk 抬上去之后
+        // 这个权限必须运行时申请，否则保存会失败（Android 10+ 走 MediaStore，不需要它）
+        if (Build.VERSION.SDK_INT >= 23 && Build.VERSION.SDK_INT <= 28) {
+            try {
+                if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != 0) {
+                    requestPermissions(new String[]{android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, 9001);
+                }
+            } catch (Throwable t) {
+                // 申请失败就算了，保存时会退回应用私有目录
+            }
+        }
         this.urlInput.addTextChangedListener(new android.text.TextWatcher() {
             @Override
             public void beforeTextChanged(CharSequence s, int a, int b, int c) {
@@ -845,6 +885,11 @@ private static final String DISCLAIMER =
         this.startBtn.setText("停止");
         this.startBtn.setEnabled(true);
         this.gotBytes.set(0L);
+        this.lastSampleBytes = 0L;
+        this.lastSampleAt = System.currentTimeMillis();
+        if (this.verifyBar != null) this.verifyBar.setProgress(0);
+        if (this.verifyLabel != null) this.verifyLabel.setText("校验：等待下载完成");
+        if (this.chart != null) this.chart.reset();
         this.totalBytes = 0L;
         this.startTime = System.currentTimeMillis();
         this.logBuf.setLength(0);
@@ -1005,11 +1050,23 @@ private static final String DISCLAIMER =
                     long j3 = MainActivity.this.gotBytes.get();
                     final int i3 = jProbeSize > 0 ? Math.min(1000, (int) ((1000 * j3) / jProbeSize)) : 0;
                     final String str3 = MainActivity.human(j3) + " / " + MainActivity.human(jProbeSize) + "  " + (((double) i3) / 10.0d) + "%  " + MainActivity.this.speedText(j3);
+                    // 折线采样：网络速度（按两次采样的差值）+ 磁盘剩余
+                    long nowAt = System.currentTimeMillis();
+                    double dt = Math.max(0.2, (nowAt - MainActivity.this.lastSampleAt) / 1000.0);
+                    double netBps = (j3 - MainActivity.this.lastSampleBytes) / dt;
+                    if (netBps < 0) netBps = 0;
+                    MainActivity.this.lastSampleBytes = j3;
+                    MainActivity.this.lastSampleAt = nowAt;
+                    final double fNet = netBps;
+                    final double fFree = MainActivity.this.freeGB(file3);
                     MainActivity.this.ui.post(new Runnable() { // from class: com.wxts.downloader.MainActivity.13.1
                         @Override // java.lang.Runnable
                         public void run() {
                             MainActivity.this.bar.setProgress(i3);
                             MainActivity.this.statusText.setText(str3);
+                            if (MainActivity.this.chart != null) {
+                                MainActivity.this.chart.push(fNet, fFree);
+                            }
                         }
                     });
                     try {
@@ -1033,6 +1090,10 @@ private static final String DISCLAIMER =
             throw new Exception("已取消");
         }
         if (!zArr3[0]) {
+            // 第二阶段：校验（读一遍 .part 算 MD5，进度打到第二条进度条）
+            log("下载完成，开始校验…");
+            setStatus("校验中…");
+            String md5 = verifyFile(file3, jProbeSize);
             log("下载完成，保存到相册/下载目录…");
             String strPublishToDownloads = publishToDownloads(file3, str2);
             long jMax = Math.max(1L, System.currentTimeMillis() - this.startTime) / 1000;
@@ -1241,6 +1302,73 @@ private static final String DISCLAIMER =
         return s.length() > 150 ? s.substring(0, 150) : s;
     }
 
+    /** 校验阶段：把下载好的文件读一遍算 MD5，进度打到第二条进度条上 */
+    private String verifyFile(File f, long total) {
+        String hex = "";
+        try {
+            MessageDigest md = MessageDigest.getInstance("MD5");
+            FileInputStream in = new FileInputStream(f);
+            byte[] buf = new byte[1 << 20];
+            long read = 0;
+            int n, lastP = -1;
+            while ((n = in.read(buf)) > 0) {
+                if (this.canceling) break;
+                md.update(buf, 0, n);
+                read += n;
+                int p = total > 0 ? (int) ((read * 1000L) / total) : 1000;
+                if (p > 1000) p = 1000;
+                if (p != lastP) {
+                    lastP = p;
+                    final int fp = p;
+                    final long fr = read;
+                    final long ft = total;
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (verifyBar != null) verifyBar.setProgress(fp);
+                            if (verifyLabel != null) {
+                                verifyLabel.setText("校验：" + (fp / 10.0d) + "%  ·  " + human(fr) + " / " + human(ft));
+                            }
+                        }
+                    });
+                }
+            }
+            in.close();
+            byte[] d = md.digest();
+            StringBuilder sb = new StringBuilder();
+            for (byte b : d) sb.append(String.format("%02x", b));
+            hex = sb.toString();
+            final String hexf = hex;
+            ui.post(new Runnable() {
+                @Override public void run() {
+                    if (verifyBar != null) verifyBar.setProgress(1000);
+                    if (verifyLabel != null) {
+                        verifyLabel.setText("校验完成 · MD5 " + hexf.substring(0, Math.min(16, hexf.length())) + "…");
+                    }
+                }
+            });
+            log("校验：MD5 " + hex);
+        } catch (Exception e) {
+            log("[!] 校验失败：" + e.getMessage());
+            final String err = String.valueOf(e.getMessage());
+            ui.post(new Runnable() {
+                @Override public void run() {
+                    if (verifyLabel != null) verifyLabel.setText("校验跳过：" + err);
+                }
+            });
+        }
+        return hex;
+    }
+
+    /** 目标目录所在卷的剩余空间（GB），给折线图第二条线 */
+    private double freeGB(File f) {
+        try {
+            String p = f != null ? f.getAbsolutePath() : getFilesDir().getAbsolutePath();
+            StatFs sf = new StatFs(p);
+            return sf.getAvailableBytes() / 1073741824.0d;
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
     private String publishToDownloads(File file, String str) throws Exception {
         if (this.saveTreeUri != null && this.saveTreeUri.length() > 0) {
             try {
@@ -1306,5 +1434,125 @@ private static final String DISCLAIMER =
                 fileOutputStream.write(bArr3, 0, i3);
             }
         }
+    }
+}
+
+/** 实时折线：网络下载速度（紫）+ 磁盘剩余空间（粉），跟 Steam 下载页那条曲线一个意思 */
+class SpeedChartView extends View {
+    private static final int CAP = 100;
+    private final double[] net = new double[CAP];
+    private final double[] free = new double[CAP];
+    private int count;
+    private int head;
+    private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint gridPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint netPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint freePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF rect = new RectF();
+    private final Path netPath = new Path();
+    private final Path freePath = new Path();
+
+    SpeedChartView(Context c) {
+        super(c);
+        setWillNotDraw(false);
+        bgPaint.setColor(0xFF1A1128);
+        gridPaint.setColor(0xFF2A1C3A);
+        gridPaint.setStrokeWidth(dp(1));
+        netPaint.setColor(0xFF7C4CC8);
+        netPaint.setStrokeWidth(dp(1.6f));
+        netPaint.setStyle(Paint.Style.STROKE);
+        freePaint.setColor(0xFFD65CBE);
+        freePaint.setStrokeWidth(dp(1.2f));
+        freePaint.setStyle(Paint.Style.STROKE);
+        textPaint.setColor(0xFFB09ECE);
+        textPaint.setTextSize(dp(9));
+    }
+
+    private float dp(float v) {
+        return v * getResources().getDisplayMetrics().density;
+    }
+
+    void reset() {
+        count = 0;
+        head = 0;
+        invalidate();
+    }
+
+    void push(double n, double f) {
+        net[head] = n;
+        free[head] = f;
+        head = (head + 1) % CAP;
+        if (count < CAP) count++;
+        invalidate();
+    }
+
+    private int idx(int i) {
+        return (head - count + i + CAP * 2) % CAP;
+    }
+
+    @Override
+    protected void onDraw(Canvas c) {
+        float w = getWidth();
+        float h = getHeight();
+        if (w <= 0 || h <= 0) return;
+        rect.set(0, 0, w, h);
+        c.drawRoundRect(rect, dp(9), dp(9), bgPaint);
+        for (int i = 1; i < 3; i++) {
+            float y = dp(16) + (h - dp(22)) * i / 3f;
+            c.drawLine(dp(8), y, w - dp(8), y, gridPaint);
+        }
+        double netMax = 1;
+        double fLo = 1e9, fHi = -1e9;
+        for (int i = 0; i < count; i++) {
+            netMax = Math.max(netMax, net[idx(i)]);
+            double v = free[idx(i)];
+            if (v > 0) {
+                fLo = Math.min(fLo, v);
+                fHi = Math.max(fHi, v);
+            }
+        }
+        if (fLo > fHi) {
+            fLo = 0;
+            fHi = 1;
+        }
+        double span = Math.max(0.3, (fHi - fLo) * 1.6);
+        double mid = (fLo + fHi) / 2;
+        drawSeries(c, net, 0, netMax * 1.1, netPath, netPaint);
+        drawSeries(c, free, mid - span / 2, mid + span / 2, freePath, freePaint);
+
+        double netNow = count > 0 ? net[(head - 1 + CAP) % CAP] : 0;
+        double freeNow = 0;
+        for (int i = count - 1; i >= 0 && i >= count - 10; i--) {
+            double v = free[idx(i)];
+            if (v > 0) {
+                freeNow = v;
+                break;
+            }
+        }
+        String legend = "网络 " + human((long) netNow) + "/s   ·   磁盘剩余 " + String.format("%.2f", freeNow) + " GB";
+        c.drawText(legend, dp(8), dp(12), textPaint);
+        c.drawText("峰值 " + human((long) netMax) + "/s", w - dp(78), dp(12), textPaint);
+    }
+
+    private void drawSeries(Canvas c, double[] data, double lo, double hi, Path p, Paint paint) {
+        if (count < 2 || hi <= lo) return;
+        float left = dp(8), right = getWidth() - dp(8), top = dp(16), bottom = getHeight() - dp(6);
+        p.reset();
+        for (int i = 0; i < count; i++) {
+            double v = Math.max(lo, Math.min(data[idx(i)], hi));
+            float x = left + (right - left) * i / (float) (count - 1);
+            float y = bottom - (bottom - top) * (float) ((v - lo) / (hi - lo));
+            if (i == 0) p.moveTo(x, y);
+            else p.lineTo(x, y);
+        }
+        c.drawPath(p, paint);
+    }
+
+    private static String human(long v) {
+        if (v < 1024) return v + " B";
+        if (v < 1048576) return String.format("%.0f KB", v / 1024.0d);
+        if (v < 1073741824L) return String.format("%.1f MB", v / 1048576.0d);
+        return String.format("%.2f GB", v / 1073741824.0d);
     }
 }
