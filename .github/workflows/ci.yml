@@ -124,8 +124,9 @@ jobs:
       - name: 构建签名 APK（与 README 同一脚本）
         shell: pwsh
         run: |
-          # 脚本会自动读 ANDROID_HOME / JAVA_HOME
+          # 脚本会自动读 ANDROID_HOME / JAVA_HOME（脚本内部会 cd 到 android/，出来后切回仓库根）
           & ./android/build-apk.ps1
+          Set-Location $env:GITHUB_WORKSPACE
           if (-not (Test-Path 'android/build/wxts-downloader.apk')) { throw "apk missing" }
 
       - name: 校验产物
