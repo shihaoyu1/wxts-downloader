@@ -77,20 +77,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 编译（README 同款参数，banner 用仓库内副本）
+      - name: 编译（README 同款参数，banner 用仓库内副本；cmd 原生语法，避开 pwsh 参数解析差异）
+        shell: cmd
+        run: >-
+          C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:anycpu /out:WxtsDownloader-win.exe /win32icon:windows\app.ico /resource:android\res\drawable\banner.jpg,WxtsBanner /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll windows\MultiDownloaderGui.cs
+
+      - name: 校验产物
         shell: pwsh
         run: |
-          $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-          if (-not (Test-Path $csc)) { throw "csc not found: $csc" }
-          & $csc /target:winexe /platform:anycpu /out:WxtsDownloader-win.exe `
-              /win32icon:windows/app.ico `
-              /resource:android/res/drawable/banner.jpg,WxtsBanner `
-              /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
-              windows/MultiDownloaderGui.cs
-          if ($LASTEXITCODE -ne 0) { throw "csc failed" }
-          $size = (Get-Item .\WxtsDownloader-win.exe).Length
-          Write-Output ("EXE size: " + $size)
-          if ($size -lt 200KB) { throw "exe suspiciously small: $size" }
+          $exe = Get-Item .\WxtsDownloader-win.exe
+          Write-Output ("EXE size: " + $exe.Length)
+          if ($exe.Length -lt 200KB) { throw "exe suspiciously small: $($exe.Length)" }
 
       - uses: actions/upload-artifact@v4
         with:
@@ -110,13 +107,19 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - uses: android-actions/setup-android@v3
-
+      # 不用 android-actions/setup-android（它内置安装的 'tools' 包在 cmdline-tools 16 里已被
+      # 官方下架，上游 action 直接报错）；ubuntu runner 自带完整 SDK，用 sdkmanager 补齐版本即可
       - name: 安装 SDK 组件（build-tools 34/35 + platform 34）
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "build-tools;34.0.0" "build-tools;35.0.0" "platforms;android-34" > /dev/null
-          ls "$ANDROID_HOME/build-tools/35.0.0" | head -8
+          set -e
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          SM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SM" ] || SM="$(command -v sdkmanager)"
+          echo "sdkmanager: $SM"
+          yes | "$SM" --licenses > /dev/null || true
+          "$SM" --install "build-tools;34.0.0" "build-tools;35.0.0" "platforms;android-34" > /dev/null
+          ls "$ANDROID_HOME/build-tools/34.0.0" | head -4
+          ls "$ANDROID_HOME/build-tools/35.0.0" | head -4
 
       - name: 构建签名 APK（与 README 同一脚本）
         shell: pwsh
