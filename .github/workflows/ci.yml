@@ -135,6 +135,8 @@ jobs:
           WxtsDownloader-win.exe --check-manifest manifest-old.json 4
           if %ERRORLEVEL% NEQ 2 exit /b 1
           echo UPDATE CHAIN E2E OK ^(verify / tamper-reject / anti-rollback^)
+          rem 最后一条 exe 的退出码是预期的 2（防回滚被拒）—— 脚本本身要显式置 0
+          exit /b 0
 
       - uses: actions/upload-artifact@v4
         with:
