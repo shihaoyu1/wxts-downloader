@@ -82,6 +82,9 @@ jobs:
     name: Windows · csc 编译 + 签名更新链端到端
     runs-on: windows-latest
     timeout-minutes: 15
+    env:
+      # Windows runner 的控制台默认 cp1252：python print 中文会 UnicodeEncodeError
+      PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@v4
 
