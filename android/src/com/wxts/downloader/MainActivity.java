@@ -59,7 +59,7 @@ import javax.net.ssl.X509TrustManager;
 
 /* JADX INFO: loaded from: classes.dex */
 public class MainActivity extends Activity {
-    public static final String AppVersion = "2.8";
+    public static final String AppVersion = "2.8.1";
     private static final int REQ_PICK_DIR = 1001;
     private static final int DEFAULT_THREADS = 16;
     /** 可选连接数：普通 / 极限 / 过载 */
@@ -1003,7 +1003,7 @@ private static final String DISCLAIMER =
             public void run() {
                 while (MainActivity.this.running && !MainActivity.this.canceling) {
                     long j3 = MainActivity.this.gotBytes.get();
-                    final int i3 = jProbeSize > 0 ? (int) ((1000 * j3) / jProbeSize) : 0;
+                    final int i3 = jProbeSize > 0 ? Math.min(1000, (int) ((1000 * j3) / jProbeSize)) : 0;
                     final String str3 = MainActivity.human(j3) + " / " + MainActivity.human(jProbeSize) + "  " + (((double) i3) / 10.0d) + "%  " + MainActivity.this.speedText(j3);
                     MainActivity.this.ui.post(new Runnable() { // from class: com.wxts.downloader.MainActivity.13.1
                         @Override // java.lang.Runnable

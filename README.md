@@ -94,9 +94,12 @@ tools/     bench_server.py（限速测试服务器）、bench*.cs、make_icon.py
 ```bat
 csc /target:winexe /platform:anycpu /out:多线程下载器.exe ^
     /win32icon:windows\app.ico ^
+    /resource:tools\banner.jpg,WxtsBanner ^
     /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll ^
     windows\MultiDownloaderGui.cs
 ```
+
+> `banner.jpg` 那行别漏：窗口顶部的横幅是编译时嵌进去的资源（`WxtsBanner`），漏掉编译出来的 exe 顶部就是空白（体积也会从约 282 KB 掉到 212 KB）。
 
 **Android**（需要 Android SDK build-tools 与 JDK）：
 

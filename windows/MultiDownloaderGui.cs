@@ -66,7 +66,7 @@ public class MainForm : Form
     private readonly List<HttpWebRequest> activeRequests = new List<HttpWebRequest>();
     private Image banner;
     private const int BannerH = 138;
-    public const string AppVersion = "2.8";
+    public const string AppVersion = "2.8.1";
     private TextBox saveDirBox;
     private GlassButton browseBtn;
     private GlassButton updateBtn;
@@ -742,6 +742,10 @@ public class MainForm : Form
             if (size <= 0) throw new Exception("拿不到文件大小（链接可能无效或已过期）");
             total = size;
             lock (sync) got = 0;
+            // 关键：每次开始下载都要把「已下字节」清零。
+            // 以前只清了 got，没清 gotTotal（进度条读的是它），
+            // 于是第二次下载会在上一次的基数上继续累加，进度冲到 170% 还不结束。
+            Interlocked.Exchange(ref gotTotal, 0);
 
             // ── 多源：输入框里贴多行链接就当作同一文件的镜像 ──
             List<string> urls = SplitUrls(url);
@@ -833,7 +837,19 @@ public class MainForm : Form
             double secs = Math.Max(0.1, (DateTime.Now - startedAt).TotalSeconds);
             Log("✅ 完成：" + outPath);
             Log("耗时 " + secs.ToString("0.0") + " 秒，平均 " + Human((long)(total / secs)) + "/s");
-            SetStatus("✅ 完成", Color.FromArgb(123, 224, 138));
+            // 收尾（不是合并，这个下载器是直接把分块写进同一个文件）：
+            // 核对磁盘上的真实大小，再把进度钉在 100%，别停在 99.9%
+            try
+            {
+                long realLen;
+                using (FileStream fs2 = new FileStream(outPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    realLen = fs2.Length;
+                if (realLen == total) Log("收尾校验：文件大小 " + Human(realLen) + " ✓");
+                else Log("[!] 收尾校验：磁盘上 " + realLen + " 字节，应该是 " + total + " 字节");
+            }
+            catch (Exception ex) { Log("[!] 收尾校验失败：" + ex.Message); }
+            SetProgress(1000);
+            SetStatus("✅ 完成  100.0%", Color.FromArgb(123, 224, 138));
             SetSpeed("");
         }
         catch (Exception ex)
@@ -871,7 +887,10 @@ public class MainForm : Form
         while (running)
         {
             long done = Interlocked.Read(ref gotTotal);
+            if (total > 0 && done > total) done = total;      // 兜底：绝不显示超过 100%
             int permille = total > 0 ? (int)(done * 1000 / total) : 0;
+            if (permille < 0) permille = 0;
+            if (permille > 1000) permille = 1000;
             double secs = Math.Max(0.1, (DateTime.Now - startedAt).TotalSeconds);
             SetProgress(permille);
             SetStatus(Human(done) + " / " + Human(total) + "   " + (permille / 10.0).ToString("0.0") + "%");
@@ -1225,7 +1244,7 @@ public class MainForm : Form
                     fs.Seek(pos, SeekOrigin.Begin);
                     byte[] buf = new byte[256 * 1024];
                     int k;
-                    while (pos <= end && (k = s.Read(buf, 0, buf.Length)) > 0)
+                    while (pos <= end && (k = s.Read(buf, 0, (int)Math.Min(buf.Length, end - pos + 1))) > 0)
                     {
                         if (canceling) return;
                         fs.Write(buf, 0, k);
