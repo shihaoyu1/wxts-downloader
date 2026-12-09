@@ -55,6 +55,7 @@ import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -62,6 +63,7 @@ import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSession;
+import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
@@ -70,16 +72,20 @@ public class MainActivity extends Activity {
     public static final String AppVersion = "2.10";
     private static final int REQ_PICK_DIR = 1001;
     private static final int DEFAULT_THREADS = 16;
-    /** 可选连接数：普通 / 极限 / 过载 */
+    /** 可选连接数：单连 / 普通 / 极限 / 过载（“1 单连”给不支持分段的源用） */
     private static final String[] THREAD_CHOICES = new String[]{
-            "8", "16", "24", "32", "48", "64", "96 极限", "128 极限", "192 过载·畜生模式", "256 过载·家里没浮木的，可以试试"
+            "1 单连", "8", "16", "24", "32", "48", "64", "96 极限", "128 极限", "192 过载·畜生模式", "256 过载·家里没浮木的，可以试试"
     };
-    private static final int[] THREAD_VALUES = new int[]{8, 16, 24, 32, 48, 64, 96, 128, 192, 256};
+    private static final int[] THREAD_VALUES = new int[]{1, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256};
     /** 写死的站点地址：没下载过也能查更新；隧道节点换了两条都能试 */
     private static final String[] SITE_ORIGINS = new String[]{
             "https://frp-jar.com:22016",
             "https://42.236.89.247:22016"
     };
+    /** 隧道节点是自签证书：trust-all 工厂只对 SITE_ORIGINS 的主机逐连接套用（见 tuneTls），
+     *  不再 setDefault 全局放行 —— 用户贴的任意地址仍走系统证书校验 */
+    private static SSLSocketFactory tunnelSslFactory = null;
+    private static HostnameVerifier tunnelHostnameVerifier = null;
     private int threads = DEFAULT_THREADS;
     private ProgressBar bar;
     private ProgressBar verifyBar;      // 第二条：校验进度
@@ -105,9 +111,12 @@ public class MainActivity extends Activity {
             java.util.Collections.synchronizedList(new java.util.ArrayList<HttpURLConnection>());
     private final AtomicLong gotBytes = new AtomicLong(0);
     private long totalBytes = 0;
+    /** 本次下载的 .part 临时文件：失败/取消时删掉（成功路径由 publishToDownloads 删） */
+    private volatile File partFile = null;
     /** 多源：同一个文件的若干镜像 */
     private String[] sources = new String[0];
-    private int[] srcFails = new int[0];
+    /** 每个源的连续失败次数：多条线程会同时 +1，必须原子 */
+    private AtomicInteger[] srcFails = new AtomicInteger[0];
     private final java.util.concurrent.atomic.AtomicInteger srcCursor = new java.util.concurrent.atomic.AtomicInteger(0);
     private long startTime = 0;
     private final StringBuilder logBuf = new StringBuilder();
@@ -371,7 +380,7 @@ public class MainActivity extends Activity {
         this.prefs = getSharedPreferences("wxts", 0);
         this.saveTreeUri = this.prefs.getString("tree", "");
         int savedThreads = this.prefs.getInt("threads", DEFAULT_THREADS);
-        int savedIdx = 1;
+        int savedIdx = 2;
         for (int k = 0; k < THREAD_VALUES.length; k++) {
             if (THREAD_VALUES[k] == savedThreads) {
                 savedIdx = k;
@@ -508,7 +517,7 @@ private static final String DISCLAIMER =
                 double bps = 0;
                 String err = null;
                 try {
-                    HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                    HttpURLConnection c = tuneTls(url, (HttpURLConnection) new URL(url).openConnection());
                     c.setConnectTimeout(15000);
                     c.setReadTimeout(15000);
                     c.setRequestProperty("Range", "bytes=0-524287");
@@ -711,7 +720,7 @@ private static final String DISCLAIMER =
             @Override // java.lang.Runnable
             public void run() {
                 try {
-                    new AlertDialog.Builder(MainActivity.this).setTitle("发现新版本 " + str).setMessage("当前 1.3，是否下载新版安装包？\n下载完成后点安装即可覆盖升级。").setPositiveButton("去下载", new DialogInterface.OnClickListener() { // from class: com.wxts.downloader.MainActivity.5.1
+                    new AlertDialog.Builder(MainActivity.this).setTitle("发现新版本 " + str).setMessage("当前 " + MainActivity.AppVersion + "，是否下载新版安装包？\n下载完成后点安装即可覆盖升级。").setPositiveButton("去下载", new DialogInterface.OnClickListener() { // from class: com.wxts.downloader.MainActivity.5.1
                         @Override // android.content.DialogInterface.OnClickListener
                         public void onClick(DialogInterface dialogInterface, int i) {
                             try {
@@ -729,7 +738,7 @@ private static final String DISCLAIMER =
 
     /* JADX INFO: Access modifiers changed from: private */
     public static String httpGet(String str) throws Exception {
-        HttpURLConnection httpURLConnection = (HttpURLConnection) new URL(str).openConnection();
+        HttpURLConnection httpURLConnection = tuneTls(str, (HttpURLConnection) new URL(str).openConnection());
         httpURLConnection.setConnectTimeout(15000);
         httpURLConnection.setReadTimeout(15000);
         httpURLConnection.setRequestProperty("User-Agent", "WxtsUpdater/1.0 (Android)");
@@ -824,7 +833,26 @@ private static final String DISCLAIMER =
             @Override // java.lang.Runnable
             public void run() {
                 MainActivity.this.logBuf.append(str).append('\n');
-                MainActivity.this.logText.setText(MainActivity.this.logBuf.toString());
+                // 日志封顶 ~200 行：超了就整行砍最老的，免得长任务把内存和 TextView 越撑越大
+                StringBuilder buf = MainActivity.this.logBuf;
+                int lines = 0;
+                for (int p = 0; p < buf.length(); p++) {
+                    if (buf.charAt(p) == 10) {
+                        lines++;
+                    }
+                }
+                int drop = lines - 200;
+                if (drop > 0) {
+                    int cut = 0;
+                    for (int p = 0; p < buf.length() && drop > 0; p++) {
+                        if (buf.charAt(p) == 10) {
+                            cut = p + 1;
+                            drop--;
+                        }
+                    }
+                    buf.delete(0, cut);
+                }
+                MainActivity.this.logText.setText(buf.toString());
                 MainActivity.this.logScroll.post(new Runnable() { // from class: com.wxts.downloader.MainActivity.7.1
                     @Override // java.lang.Runnable
                     public void run() {
@@ -845,7 +873,15 @@ private static final String DISCLAIMER =
         });
     }
 
+    /** 只把 trust-all 工厂建出来存着；不再 setDefault 全局放行（套用规则见 tuneTls） */
     private void trustAllTls() {
+        initTunnelTls();
+    }
+
+    private static void initTunnelTls() {
+        if (tunnelSslFactory != null) {
+            return;
+        }
         try {
             TrustManager[] trustManagerArr = {new X509TrustManager() { // from class: com.wxts.downloader.MainActivity.9
                 @Override // javax.net.ssl.X509TrustManager
@@ -863,15 +899,45 @@ private static final String DISCLAIMER =
             }};
             SSLContext sSLContext = SSLContext.getInstance("TLS");
             sSLContext.init(null, trustManagerArr, new SecureRandom());
-            HttpsURLConnection.setDefaultSSLSocketFactory(sSLContext.getSocketFactory());
-            HttpsURLConnection.setDefaultHostnameVerifier(new HostnameVerifier() { // from class: com.wxts.downloader.MainActivity.10
+            tunnelSslFactory = sSLContext.getSocketFactory();
+            tunnelHostnameVerifier = new HostnameVerifier() { // from class: com.wxts.downloader.MainActivity.10
                 @Override // javax.net.ssl.HostnameVerifier
                 public boolean verify(String str, SSLSession sSLSession) {
                     return true;
                 }
-            });
+            };
         } catch (Exception e) {
         }
+    }
+
+    /** 隧道节点（SITE_ORIGINS 的主机）用自签证书：只对这些地址逐连接放行 TLS；
+     *  其它任意 URL（用户贴的链接、保存的 origin）保持系统默认证书校验 */
+    private static HttpURLConnection tuneTls(String urlStr, HttpURLConnection conn) {
+        if (!(conn instanceof HttpsURLConnection) || !isTunnelUrl(urlStr)) {
+            return conn;
+        }
+        initTunnelTls();
+        HttpsURLConnection https = (HttpsURLConnection) conn;
+        if (tunnelSslFactory != null) {
+            https.setSSLSocketFactory(tunnelSslFactory);
+        }
+        if (tunnelHostnameVerifier != null) {
+            https.setHostnameVerifier(tunnelHostnameVerifier);
+        }
+        return conn;
+    }
+
+    private static boolean isTunnelUrl(String urlStr) {
+        try {
+            String host = new URL(urlStr).getHost();
+            for (int i = 0; i < SITE_ORIGINS.length; i++) {
+                if (host.equalsIgnoreCase(new URL(SITE_ORIGINS[i]).getHost())) {
+                    return true;
+                }
+            }
+        } catch (Exception e) {
+        }
+        return false;
     }
 
     /** 断掉所有在途连接，让阻塞的 read 立刻抛异常 */
@@ -898,6 +964,7 @@ private static final String DISCLAIMER =
         if (this.verifyLabel != null) this.verifyLabel.setText("校验：等待下载完成");
         if (this.chart != null) this.chart.reset();
         this.totalBytes = 0L;
+        this.partFile = null;
         this.startTime = System.currentTimeMillis();
         this.logBuf.setLength(0);
         this.logText.setText("");
@@ -917,47 +984,56 @@ private static final String DISCLAIMER =
         new Thread(new Runnable() { // from class: com.wxts.downloader.MainActivity.11
             @Override // java.lang.Runnable
             public void run() {
-                Handler handler;
-                Runnable runnable;
                 try {
                     try {
                         MainActivity.this.doDownload(str);
                         MainActivity.this.running = false;
-                        handler = MainActivity.this.ui;
-                        runnable = new Runnable() { // from class: com.wxts.downloader.MainActivity.11.1
-                            @Override // java.lang.Runnable
-                            public void run() {
-                                MainActivity.this.startBtn.setText("开始下载");
-                                MainActivity.this.startBtn.setEnabled(true);
-                            }
-                        };
                     } catch (Exception e2) {
-                        MainActivity.this.log("失败：" + e2.getClass().getSimpleName() + " " + e2.getMessage());
-                        MainActivity.this.setStatus("下载失败");
                         MainActivity.this.running = false;
-                        handler = MainActivity.this.ui;
-                        runnable = new Runnable() { // from class: com.wxts.downloader.MainActivity.11.1
+                        // 失败/取消都把 .part 垃圾清掉，别在应用私有目录里越积越多
+                        MainActivity.this.deletePartFile();
+                        if (!MainActivity.this.canceling) {
+                            MainActivity.this.log("失败：" + e2.getClass().getSimpleName() + " " + e2.getMessage());
+                            String msg = e2.getMessage();
+                            MainActivity.this.setStatus(msg != null && msg.length() > 0 ? "下载失败：" + msg : "下载失败");
+                        }
+                        // 取消时 doDownload 里已提示「已停止（文件不完整）」，不再当失败报
+                    } finally {
+                        // 无论成功/失败/取消，前台服务都收掉，别让通知挂着耗电
+                        DownloadKeepAliveService.stop(MainActivity.this);
+                        MainActivity.this.ui.post(new Runnable() { // from class: com.wxts.downloader.MainActivity.11.1
                             @Override // java.lang.Runnable
                             public void run() {
                                 MainActivity.this.startBtn.setText("开始下载");
                                 MainActivity.this.startBtn.setEnabled(true);
                             }
-                        };
+                        });
                     }
-                    handler.post(runnable);
                 } catch (Throwable th) {
                     MainActivity.this.running = false;
                     MainActivity.this.ui.post(new Runnable() { // from class: com.wxts.downloader.MainActivity.11.1
                         @Override // java.lang.Runnable
                         public void run() {
                             MainActivity.this.startBtn.setText("开始下载");
-                                MainActivity.this.startBtn.setEnabled(true);
+                            MainActivity.this.startBtn.setEnabled(true);
                         }
                     });
                     throw th;
                 }
             }
         }).start();
+    }
+
+    /** 失败/取消时把 .part 临时文件删掉（成功路径由 publishToDownloads 删） */
+    private void deletePartFile() {
+        File f = this.partFile;
+        this.partFile = null;
+        if (f != null && f.exists()) {
+            try {
+                f.delete();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     /* JADX INFO: Access modifiers changed from: private */
@@ -991,7 +1067,10 @@ private static final String DISCLAIMER =
             }
         }
         this.sources = mirrors.toArray(new String[0]);
-        this.srcFails = new int[this.sources.length];
+        this.srcFails = new AtomicInteger[this.sources.length];
+        for (int i = 0; i < this.srcFails.length; i++) {
+            this.srcFails[i] = new AtomicInteger(0);
+        }
         if (this.sources.length > 1) {
             log("多源模式：" + this.sources.length + " 个源同时下，按块轮换；某个源失败会自动绕开");
         }
@@ -1005,6 +1084,18 @@ private static final String DISCLAIMER =
             throw new Exception("拿不到可写目录");
         }
         File file = new File(externalFilesDir, strGuessName + ".part");
+        this.partFile = file;
+        // 先看磁盘够不够：.part 是稀疏文件，不够也是下到一半才炸，提前报明白
+        long freeBytes = -1L;
+        try {
+            freeBytes = new StatFs(externalFilesDir.getAbsolutePath()).getAvailableBytes();
+        } catch (Throwable t) {
+            // StatFs 拿不到就跳过预检，照旧往下走
+        }
+        long needBytes = jProbeSize + 32L * 1024 * 1024;
+        if (freeBytes >= 0 && freeBytes < needBytes) {
+            throw new Exception("磁盘空间不足：需要约 " + human(needBytes) + "，剩余 " + human(freeBytes));
+        }
         RandomAccessFile randomAccessFile = new RandomAccessFile(file, "rw");
         randomAccessFile.setLength(jProbeSize);
         randomAccessFile.close();
@@ -1084,7 +1175,7 @@ private static final String DISCLAIMER =
                         MainActivity.this.lastNotifyAt = notifyNow;
                         DownloadKeepAliveService.update(MainActivity.this,
                                 "正在下载 " + (((double) i3) / 10.0d) + "%  ·  " +
-                                MainActivity.human(j3) + " / " + MainActivity.human(jProbeSize));
+                                MainActivity.human(j3) + " / " + MainActivity.human(jProbeSize), i3);
                     }
                     try {
                         Thread.sleep(400L);
@@ -1126,15 +1217,20 @@ private static final String DISCLAIMER =
 
     private long probeSize(String str) throws Exception {
         HttpURLConnection httpURLConnectionOpen = open(str, 0L, 0L);
+        // 挑明要 1 字节：探大小顺带探这源理不理 Range（镜像探测时把不分段的源暴露出来）
+        httpURLConnectionOpen.setRequestProperty("Range", "bytes=0-0");
         try {
             int responseCode = httpURLConnectionOpen.getResponseCode();
             if (responseCode == 206) {
                 String headerField = httpURLConnectionOpen.getHeaderField("Content-Range");
-                if (headerField == null || !headerField.contains("/")) {
-                    httpURLConnectionOpen.disconnect();
-                    return -1L;
+                long j = -1L;
+                if (headerField != null && headerField.contains("/")) {
+                    try {
+                        j = Long.parseLong(headerField.substring(headerField.lastIndexOf(47) + 1).trim());
+                    } catch (NumberFormatException nfe) {
+                        j = -1L;   // 总大小是“*”（动态内容）：按拿不到大小处理
+                    }
                 }
-                long j = Long.parseLong(headerField.substring(headerField.lastIndexOf(47) + 1).trim());
                 httpURLConnectionOpen.disconnect();
                 return j;
             }
@@ -1154,7 +1250,7 @@ private static final String DISCLAIMER =
     }
 
     private HttpURLConnection open(String str, long j, long j2) throws Exception {
-        HttpURLConnection httpURLConnection = (HttpURLConnection) new URL(str).openConnection();
+        HttpURLConnection httpURLConnection = tuneTls(str, (HttpURLConnection) new URL(str).openConnection());
         httpURLConnection.setConnectTimeout(20000);
         httpURLConnection.setReadTimeout(60000);
         httpURLConnection.setRequestProperty("User-Agent", "WxtsMultiDownloader/1.0 (Android)");
@@ -1175,12 +1271,12 @@ private static final String DISCLAIMER =
         }
         for (int k = 0; k < this.sources.length * 2; k++) {
             int i = Math.abs(this.srcCursor.getAndIncrement() % this.sources.length);
-            if (this.srcFails[i] < 3) {
+            if (this.srcFails[i].get() < 3) {
                 return this.sources[i];
             }
         }
         for (int i = 0; i < this.srcFails.length; i++) {
-            this.srcFails[i] = 0;
+            this.srcFails[i].set(0);
         }
         return this.sources[0];
     }
@@ -1197,45 +1293,83 @@ private static final String DISCLAIMER =
     public void downloadChunk(File file, long start, long end) throws Exception {
         long pos = start;
         int attempt = 0;
-        while (pos <= end && this.running && !this.canceling) {
-            String u = pickSource();
-            int idx = sourceIndex(u);
-            HttpURLConnection conn = null;
-            try {
-                conn = open(u, pos, end);
-                this.activeConns.add(conn);
-                InputStream in = conn.getInputStream();
-                RandomAccessFile out = new RandomAccessFile(file, "rw");
-                out.seek(pos);
-                byte[] buf = new byte[262144];
-                int n;
-                while (pos <= end && !this.canceling && (n = in.read(buf)) > 0) {
-                    out.write(buf, 0, n);
-                    pos += n;
-                    this.gotBytes.addAndGet(n);
-                }
-                out.close();
-                in.close();
-                if (pos > end || this.canceling) {
-                    return;
-                }
-            } catch (Exception e) {
-                if (this.canceling) {
-                    return;                 // 用户点了停止，disconnect 会抛异常，直接退出
-                }
-                if (idx >= 0) {
-                    this.srcFails[idx] = this.srcFails[idx] + 1;
-                }
-                if (++attempt > 8) {
-                    throw e;
-                }
-                Thread.sleep(300L * Math.min(attempt, 4));
-            } finally {
-                if (conn != null) {
-                    this.activeConns.remove(conn);
-                    try { conn.disconnect(); } catch (Exception ignored) { }
+        // 文件句柄只开一次：以前每轮重试都 new 一个、异常路径还不关，过载模式跑一阵就句柄泄漏
+        RandomAccessFile out = new RandomAccessFile(file, "rw");
+        try {
+            while (pos <= end && this.running && !this.canceling) {
+                String u = pickSource();
+                int idx = sourceIndex(u);
+                HttpURLConnection conn = null;
+                try {
+                    conn = open(u, pos, end);
+                    this.activeConns.add(conn);
+                    int code = conn.getResponseCode();
+                    // 必须是 206 且 Content-Range 起点等于要写的 pos；200 只在 pos==0（从头开始）
+                    // 时可以收。否则对面没理 Range，会把整份文件错位写进 pos 偏移直接毁文件 ——
+                    // 宁可算这源失败去重试/换源，也绝不能写
+                    if (code != 206 && !(code == 200 && pos == 0)) {
+                        throw new Exception("HTTP " + code + "：不是分段响应，拒绝错位写入");
+                    }
+                    if (code == 206) {
+                        long startAt = contentRangeStart(conn.getHeaderField("Content-Range"));
+                        if (startAt != pos) {
+                            throw new Exception("Content-Range 起点 " + startAt + " != 请求起点 " + pos + "，拒绝写入");
+                        }
+                    }
+                    InputStream in = conn.getInputStream();
+                    out.seek(pos);
+                    byte[] buf = new byte[262144];
+                    int n;
+                    while (pos <= end && !this.canceling && (n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                        pos += n;
+                        this.gotBytes.addAndGet(n);
+                    }
+                    in.close();
+                    if (pos > end || this.canceling) {
+                        return;
+                    }
+                } catch (Exception e) {
+                    if (this.canceling) {
+                        return;                 // 用户点了停止，disconnect 会抛异常，直接退出
+                    }
+                    if (idx >= 0) {
+                        this.srcFails[idx].incrementAndGet();
+                    }
+                    if (++attempt > 8) {
+                        throw e;
+                    }
+                    Thread.sleep(300L * Math.min(attempt, 4));
+                } finally {
+                    if (conn != null) {
+                        this.activeConns.remove(conn);
+                        try { conn.disconnect(); } catch (Exception ignored) { }
+                    }
                 }
             }
+        } finally {
+            try { out.close(); } catch (Exception ignored) { }
+        }
+    }
+
+    /** 从 “bytes 123-456/789”（或个别服务器的 “bytes=123-…”）里抠出起点 123；解析不了返回 -1（调用方按起点不匹配处理） */
+    private static long contentRangeStart(String cr) {
+        if (cr == null) {
+            return -1L;
+        }
+        try {
+            String s = cr.trim();
+            int i = 0;
+            while (i < s.length() && !Character.isDigit(s.charAt(i))) {
+                i++;
+            }
+            int dash = s.indexOf('-', i);
+            if (i >= s.length() || dash <= i) {
+                return -1L;
+            }
+            return Long.parseLong(s.substring(i, dash).trim());
+        } catch (Exception e) {
+            return -1L;
         }
     }
 

@@ -304,6 +304,13 @@
     showLogin();
   });
 
+  // 黑名单里的 device/IP 来自请求头，属于不可信数据：插 innerHTML 前必须过 esc()
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"]/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c];
+    });
+  }
+
   async function loadBlacklist() {
     if (!state.token || !els.blackList) return;
     try {
@@ -322,10 +329,10 @@
         var dev = it.device || ("IP " + (it.ip || "-"));
         var short = dev.length > 18 ? dev.slice(0, 8) + "…" + dev.slice(-4) : dev;
         return '<div class="black-row">' +
-          '<div class="black-main"><b>' + short + '</b>' +
-          '<span class="black-sub">' + (it.ip || "-") + ' · ' + (it.reason || "") +
-          ' · ' + (it.time_str || "") + '</span></div>' +
-          '<button class="black-btn" data-dev="' + dev + '">解封</button></div>';
+          '<div class="black-main"><b>' + esc(short) + '</b>' +
+          '<span class="black-sub">' + esc(it.ip || "-") + ' · ' + esc(it.reason || "") +
+          ' · ' + esc(it.time_str || "") + '</span></div>' +
+          '<button class="black-btn" data-dev="' + esc(dev) + '">解封</button></div>';
       }).join("");
     } catch (e) {}
   }
@@ -500,7 +507,7 @@
       d.items.forEach(function (it) {
         var tag = it.blocked === "maintenance" ? '<span class="sec-badge b-maintenance">维护拦截</span>'
           : it.blocked === "blacklist" ? '<span class="sec-badge b-blacklist">黑名单</span>' : "";
-        var st = it.status >= 400 ? '<span class="sec-badge s-err">' + it.status + "</span>" : it.status;
+        var st = it.status >= 400 ? '<span class="sec-badge s-err">' + esc(it.status) + "</span>" : esc(it.status);
         html += "<tr><td>" + esc(it.time_str) + "</td><td>" + esc(it.ip) + "</td><td>" +
           esc(it.method) + '</td><td class="path" title="' + esc(it.path) + '">' + esc(it.path) +
           "</td><td>" + (tag ? tag + " " : "") + st + "</td></tr>";

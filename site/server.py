@@ -35,7 +35,6 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-import warnings
 import xml.etree.ElementTree as ET
 
 import security
@@ -47,14 +46,8 @@ try:
 except Exception:  # pragma: no cover
     pyzipper = None
 
-try:
-    # Python 3.11 起 cgi 被标记弃用，启动时必打一行 DeprecationWarning。
-    # 这里只屏蔽这一条警告，别让它每次启动都往 stderr 里塞噪音。
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        import cgi  # Python <= 3.12
-except ImportError:  # Python 3.13+ 已移除
-    cgi = None
+# multipart/form-data 的解析由本文件自带的 _parse_multipart() 完成（流式、限量）；
+# 标准库 cgi 在 3.11 起废弃、3.13 已移除，不再依赖它。
 
 
 APP_VERSION = "1.0.0"
@@ -78,7 +71,10 @@ try:
     MAX_UPLOAD = int(os.environ.get("NB_MAX_UPLOAD_MB", "10240")) * 1024 * 1024
 except ValueError:
     MAX_UPLOAD = 10240 * 1024 * 1024
-DEFAULT_PORT = int(os.environ.get("NB_PORT", "8000"))
+try:
+    DEFAULT_PORT = int(os.environ.get("NB_PORT", "8000"))
+except ValueError:
+    DEFAULT_PORT = 8000
 
 # 已经压缩过的格式直接存储，节省 CPU；其余使用 deflate
 # 上传的文件本身已经是压缩包时，原样保存（不再套一层 zip）
@@ -107,6 +103,7 @@ ZIP_LOCK = threading.Lock()
 # 删除密钥 / 管理端
 # --------------------------------------------------------------------------
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+CONFIG_LOCK = threading.Lock()          # 每一处「读 config → 改 → 写回」都过这把锁，防止并发写至丢字段
 DELETE_KEY_TTL = 60            # 密钥有效期（秒）
 ADMIN_TOKEN_TTL = 2 * 3600     # 管理端登录有效期
 
@@ -127,6 +124,10 @@ def write_config(cfg):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
     os.replace(tmp, CONFIG_PATH)
+    try:
+        os.chmod(CONFIG_PATH, 0o600)      # 里面是管理员口令/访问密钥/签名密钥，别让同机其他用户读到
+    except OSError:
+        pass                              # Windows/个别文件系统上 chmod 能力有限，失败就算了
 
 KEY_LOCK = threading.Lock()
 _KEY_STATE = {"key": "", "window": 0}
@@ -317,24 +318,26 @@ _DL_SECRET_CACHE = {"v": ""}
 
 
 def dl_secret():
-    if _DL_SECRET_CACHE["v"]:
-        return _DL_SECRET_CACHE["v"]
-    cfg = read_config()
-    secret = str(cfg.get("dl_secret", "")).strip()
-    if len(secret) < 32:
-        secret = secrets.token_hex(32)
-        cfg["dl_secret"] = secret
-        try:
-            write_config(cfg)
-        except OSError:
-            pass
-    _DL_SECRET_CACHE["v"] = secret
-    return secret
+    with CONFIG_LOCK:
+        if _DL_SECRET_CACHE["v"]:
+            return _DL_SECRET_CACHE["v"]
+        cfg = read_config()
+        secret = str(cfg.get("dl_secret", "")).strip()
+        if len(secret) < 32:
+            secret = secrets.token_hex(32)
+            cfg["dl_secret"] = secret
+            try:
+                write_config(cfg)
+            except OSError:
+                pass
+        _DL_SECRET_CACHE["v"] = secret
+        return secret
 
 
 def make_dl_token(name, ttl=DL_LINK_TTL):
+    # 用 JSON 数组当签名载荷：名称里可以有 "|"，旧式 "name|exp" 拼接存在歧义碰撞的可能
     exp = int(time.time()) + max(60, int(ttl))
-    msg = "%s|%d" % (name, exp)
+    msg = json.dumps(["dl", name, exp], ensure_ascii=False, separators=(",", ":"))
     sig = hmac.new(dl_secret().encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
     return "%d-%s" % (exp, sig)
 
@@ -347,16 +350,17 @@ def check_dl_token(token, name):
         return False
     if exp < time.time():
         return False
-    msg = "%s|%d" % (name, exp)
+    msg = json.dumps(["dl", name, exp], ensure_ascii=False, separators=(",", ":"))
     want = hmac.new(dl_secret().encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
     return secrets.compare_digest(want, sig)
 
 
 # 压缩包内单个文件的下载直链：把「包名 + 条目名」一起签进 token，
 # 这样链接既不能换包也不能换文件，过期时间同整包直链。
+# 载荷用 JSON 数组 —— zip 内条目名可以包含 "|"，旧式 "e|zip|entry|exp" 字符串拼接存在歧义碰撞。
 def make_entry_token(zip_name, entry, ttl=DL_LINK_TTL):
     exp = int(time.time()) + max(60, int(ttl))
-    msg = "e|%s|%s|%d" % (zip_name, entry, exp)
+    msg = json.dumps(["e", zip_name, entry, exp], ensure_ascii=False, separators=(",", ":"))
     sig = hmac.new(dl_secret().encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
     return "%d-%s" % (exp, sig)
 
@@ -369,9 +373,15 @@ def check_entry_token(token, zip_name, entry):
         return False
     if exp < time.time():
         return False
-    msg = "e|%s|%s|%d" % (zip_name, entry, exp)
+    msg = json.dumps(["e", zip_name, entry, exp], ensure_ascii=False, separators=(",", ":"))
     want = hmac.new(dl_secret().encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
     return secrets.compare_digest(want, sig)
+
+
+# /api/zip-raw 只给本机 ffmpeg/ffprobe 内部使用。老版只拦「非 127.0.0.1」，
+# 但走 frp 隧道时公网用户的对端也是 127.0.0.1，等于敞开；现在额外要求
+# 每次启动随机生成的内部门令：服务端自己拼的 URL 会带上，外部请求拿不到。
+INTERNAL_TOKEN = secrets.token_urlsafe(24)
 
 
 # --------------------------------------------------------------------------
@@ -566,6 +576,10 @@ def zip_open_member(zf, info, pwd):
     return zf.open(info)
 
 
+def _zip_raise_encrypted():
+    raise ValueError("这个文件是加密的，需要先输入密码")
+
+
 def build_zip_tree(infos):
     """把扁平的条目列表变成目录树，前端按「文件夹 → 里面有什么」显示"""
     root = {"name": "", "type": "dir", "path": "", "children": [], "count": 0, "size": 0}
@@ -592,18 +606,26 @@ def build_zip_tree(infos):
         })
 
     def tally(node):
-        n, s = 0, 0
-        for c in node["children"]:
-            if c["type"] == "dir":
-                cn, cs = tally(c)
-                n += cn
-                s += cs
-            else:
-                n += 1
-                s += c.get("size", 0)
-        node["count"], node["size"] = n, s
-        node["children"].sort(key=lambda c: (0 if c["type"] == "dir" else 1, c["name"].lower()))
-        return n, s
+        # 迭代后序遍历：恶意 zip 可以埋上千层目录把递归打爆成 RecursionError
+        stack = [(node, False)]
+        while stack:
+            cur, ready = stack.pop()
+            if not ready:
+                stack.append((cur, True))
+                for c in cur["children"]:
+                    if c["type"] == "dir":
+                        stack.append((c, False))
+                continue
+            n, s = 0, 0
+            for c in cur["children"]:
+                if c["type"] == "dir":
+                    n += c.get("count", 0)
+                    s += c.get("size", 0)
+                else:
+                    n += 1
+                    s += c.get("size", 0)
+            cur["count"], cur["size"] = n, s
+            cur["children"].sort(key=lambda c: (0 if c["type"] == "dir" else 1, c["name"].lower()))
 
     tally(root)
     return root
@@ -768,8 +790,13 @@ def office_preview(zf, info, pwd):
 PREVIEW_CACHE_DIR = os.path.join(DATA_DIR, "preview-cache")
 PREVIEW_SRC_MAX = 300 * 1024 * 1024      # 超过这个体积只转前 N 秒
 PREVIEW_CLIP_SECONDS = 60                # 大视频只预览前 60 秒
+DECRYPT_MAX = 4 * 1024 * 1024 * 1024    # 单个加密条目解密缓存的上限（防止伪造 file_size 把磁盘塞满）
 _PREVIEW_BUILDING = {}
 _PREVIEW_BUILD_LOCK = threading.Lock()
+
+# 资源上限：并发连接数、并发 ffmpeg 数（转码是重活，3 个同时够多了）
+_CONN_SEM = threading.Semaphore(64)
+_FF_SEM = threading.Semaphore(3)
 
 
 def _ffmpeg_path():
@@ -778,8 +805,7 @@ def _ffmpeg_path():
     if cand and os.path.isfile(cand):
         return cand
     for c in (os.environ.get("FFMPEG_PATH", ""),
-              os.path.join(BASE_DIR, "tools", "ffmpeg.exe"),
-              r"E:\Users\USER\Documents\deepseek-harness\default-workspace\tools\ffmpeg\ffmpeg-master-latest-win64-gpl\bin\ffmpeg.exe"):
+              os.path.join(BASE_DIR, "tools", "ffmpeg.exe")):
         if c and os.path.isfile(c):
             return c
     return "ffmpeg"
@@ -828,17 +854,29 @@ def _seven_zip_path():
     return None
 
 
-def _decrypt_with_7z(zfull, entry, pwd, tmp):
-    """用 7z 原生解密（快）；密码只能走 -p 参数，单用户机器上可以接受"""
+def _decrypt_with_7z(zfull, entry, pwd, tmp, limit):
+    """用 7z 原生解密（快）；密码只能走 -p 参数，单用户机器上可以接受。
+    只读 limit 个字节：zip 元数据是可伪造的，防止声明 1MB 实际解出 10GB 的炸弹。"""
     seven = _seven_zip_path()
     if not seven:
         return False
     pwd_s = pwd.decode("utf-8", "replace") if isinstance(pwd, (bytes, bytearray)) else str(pwd)
     try:
         with open(tmp, "wb") as fh:
-            proc = subprocess.run([seven, "e", "-so", "-y", "-p" + pwd_s, zfull, entry],
-                                  stdout=fh, stderr=subprocess.PIPE, timeout=1800)
-        return proc.returncode == 0 and os.path.isfile(tmp) and os.path.getsize(tmp) > 0
+            proc = subprocess.Popen([seven, "e", "-so", "-y", "-p" + pwd_s, zfull, entry],
+                                     stdout=fh, stderr=subprocess.PIPE)
+            try:
+                err = proc.communicate(timeout=1800)[1]
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+                return False
+        if proc.returncode != 0:
+            return False
+        # 7z 输出量超出声明大小 → 元数据在撒谎，拒绝这份缓存
+        if os.path.isfile(tmp) and os.path.getsize(tmp) > limit:
+            return False
+        return os.path.isfile(tmp) and os.path.getsize(tmp) > 0
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -858,6 +896,8 @@ def decrypted_entry_path(zip_name, entry, pwd):
         size = info.file_size
     if not pwd:
         raise ValueError("这个文件是加密的，需要先输入密码")
+    if size > DECRYPT_MAX:
+        raise ValueError("这个加密文件太大（超过 %s），暂不支持在线解密预览，请直接下载" % human_size(DECRYPT_MAX))
     st = os.stat(zfull)
     raw = "dec|%s|%s|%d|%d|%d" % (zip_name, entry, size, int(st.st_mtime), int(st.st_size))
     key = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:24]
@@ -873,7 +913,7 @@ def decrypted_entry_path(zip_name, entry, pwd):
             return out
         tmp = out + ".part-%s" % uuid.uuid4().hex[:8]
         try:
-            used_7z = _decrypt_with_7z(zfull, entry, pwd, tmp)
+            used_7z = _decrypt_with_7z(zfull, entry, pwd, tmp, size)
             if used_7z and os.path.getsize(tmp) == size:
                 os.replace(tmp, out)
                 print("  解密缓存：%s（7z，%s）" % (entry, human_size(size)))
@@ -887,10 +927,14 @@ def decrypted_entry_path(zip_name, entry, pwd):
             with open_zip(zfull) as zf:
                 info = zf.getinfo(entry)
                 with zip_open_member(zf, info, pwd) as src, open(tmp, "wb") as dst:
+                    written = 0
                     while True:
                         chunk = src.read(1 << 20)
                         if not chunk:
                             break
+                        written += len(chunk)
+                        if written > size:      # 声明的大小和真实数据不一致：伪造元数据，拒收
+                            raise ValueError("解密后的数据量与压缩包记录不符，已停止")
                         dst.write(chunk)
             if os.path.getsize(tmp) != size:
                 raise ValueError("解密后的文件和压缩包里记录的大小不一致")
@@ -962,6 +1006,7 @@ def build_preview(zip_name, entry, kind, pwd=None, src_path=None):
         raise ValueError("预览生成失败或超时")
 
     tmp = None
+    tmp_out = None
     try:
         os.makedirs(PREVIEW_CACHE_DIR, exist_ok=True)
         full = safe_zip_path(zip_name)
@@ -983,7 +1028,9 @@ def build_preview(zip_name, entry, kind, pwd=None, src_path=None):
             with Image.open(tmp) as im:
                 im = im.convert("RGB")
                 im.thumbnail((1600, 1600))
-                im.save(out, "JPEG", quality=82, optimize=True)
+                tmp_out = out + ".part"          # 先写临时文件再替换，中途失败不会留下半截缓存被当成成品
+                im.save(tmp_out, "JPEG", quality=82, optimize=True)
+                os.replace(tmp_out, out)
             return out
 
         if kind not in ("video", "audio"):
@@ -1001,6 +1048,7 @@ def build_preview(zip_name, entry, kind, pwd=None, src_path=None):
             input_args = ["-i", "pipe:0"]
         clipped = src_size > PREVIEW_SRC_MAX
         ff = _ffmpeg_path()
+        tmp_out = out + ".part"                  # 同上：写 .part，成功才 replace 成正式缓存
         if kind == "video":
             cmd = [ff, "-y", "-hide_banner", "-loglevel", "error"] + input_args
             if clipped:
@@ -1010,52 +1058,65 @@ def build_preview(zip_name, entry, kind, pwd=None, src_path=None):
                     "-profile:v", "main", "-level", "4.0",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "34",
                     "-c:a", "aac", "-b:a", "48k", "-ac", "1",
-                    "-movflags", "+faststart", out]
+                    "-movflags", "+faststart", tmp_out]
             timeout = 420
         else:
             cmd = [ff, "-y", "-hide_banner", "-loglevel", "error"] + input_args + [
                    "-c:a", "libmp3lame", "-b:a", "96k"]
             if clipped:
                 cmd += ["-t", str(PREVIEW_CLIP_SECONDS)]
-            cmd += [out]
+            cmd += [tmp_out]
             timeout = 240
 
-        if src_path and os.path.isfile(src_path):
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        else:
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            try:
-                with open_zip(full) as zf:
-                    with zip_open_member(zf, zf.getinfo(entry), pwd) as src:
-                        while True:
-                            chunk = src.read(1 << 20)
-                            if not chunk:
-                                break
-                            proc.stdin.write(chunk)
-            except (BrokenPipeError, OSError):
-                pass          # ffmpeg 达到 -t 时限会提前关管道，正常
-            finally:
+        if not _FF_SEM.acquire(timeout=10):
+            raise ValueError("转码任务太多，请稍后再试")
+        try:
+            if src_path and os.path.isfile(src_path):
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            else:
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                 try:
-                    proc.stdin.close()
+                    with open_zip(full) as zf:
+                        with zip_open_member(zf, zf.getinfo(entry), pwd) as src:
+                            while True:
+                                chunk = src.read(1 << 20)
+                                if not chunk:
+                                    break
+                                proc.stdin.write(chunk)
+                except (BrokenPipeError, OSError):
+                    pass          # ffmpeg 达到 -t 时限会提前关管道，正常
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+            try:
+                err = proc.communicate(timeout=timeout)[1]
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
                 except Exception:
                     pass
-        try:
-            err = proc.communicate(timeout=timeout)[1]
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            raise ValueError("转码超时，这个文件可能太大")
-        if proc.returncode != 0 or not os.path.isfile(out) or os.path.getsize(out) == 0:
-            msg = (err or b"").decode("utf-8", "replace")[:160]
-            raise ValueError("转码失败：" + (msg or "ffmpeg 返回错误"))
-        return out
+                raise ValueError("转码超时，这个文件可能太大")
+            if proc.returncode != 0 or not os.path.isfile(tmp_out) or os.path.getsize(tmp_out) == 0:
+                msg = (err or b"").decode("utf-8", "replace")[:160]
+                if msg:
+                    print("  [转码失败] %s" % msg)   # 细节进服务端日志，不透给客户端
+                raise ValueError("转码失败（ffmpeg 返回错误）")
+            os.replace(tmp_out, out)
+            return out
+        finally:
+            _FF_SEM.release()
     finally:
-        if tmp:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+        for junk in (tmp, tmp_out):
+            if junk and os.path.isfile(junk):
+                try:
+                    os.remove(junk)
+                except OSError:
+                    pass
         with _PREVIEW_BUILD_LOCK:
             ev = _PREVIEW_BUILDING.pop(out, None)
         if ev:
@@ -1126,6 +1187,7 @@ def _run_full_preview(zip_name, entry, out, job):
     tmp = out + ".part"
     ff = _ffmpeg_path()
     full = safe_zip_path(zip_name)
+    ff_held = False
     try:
         with open_zip(full) as zf:
             info = zf.getinfo(entry)
@@ -1137,6 +1199,9 @@ def _run_full_preview(zip_name, entry, out, job):
                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "34",
                    "-c:a", "aac", "-b:a", "48k", "-ac", "1",
                    "-movflags", "+faststart", tmp]
+            if not _FF_SEM.acquire(timeout=30):
+                raise ValueError("转码任务太多，整片预览稍后再试")
+            ff_held = True
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             fed = 0
@@ -1154,10 +1219,20 @@ def _run_full_preview(zip_name, entry, out, job):
                     proc.stdin.close()
                 except Exception:
                     pass
-            err = proc.communicate()[1]
+            try:
+                err = proc.communicate(timeout=900)[1]      # 卡死的 ffmpeg 不能把线程永远挂着
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+                raise ValueError("整片转码超时")
         if proc.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
             msg = (err or b"").decode("utf-8", "replace")[:200]
-            raise ValueError("整片转码失败：" + (msg or "ffmpeg 返回错误"))
+            if msg:
+                print("  [整片转码失败] %s" % msg)
+            raise ValueError("整片转码失败（ffmpeg 返回错误）")
         os.replace(tmp, out)
         job["state"] = "ready"
         job["percent"] = 100
@@ -1169,9 +1244,13 @@ def _run_full_preview(zip_name, entry, out, job):
                 os.remove(tmp)
         except OSError:
             pass
+    finally:
+        if ff_held:
+            _FF_SEM.release()
 
 
 _DURATION_CACHE = {}
+_DURATION_CACHE_MAX = 256               # 有界：不同视频的数量有限，但别给恶意包无限涨
 
 
 def probe_video_duration(zip_name, entry, port, src_path=None):
@@ -1183,8 +1262,8 @@ def probe_video_duration(zip_name, entry, port, src_path=None):
     probe = os.path.join(os.path.dirname(ff), "ffprobe.exe")
     if not os.path.isfile(probe):
         probe = "ffprobe"
-    url = "http://127.0.0.1:%d/api/zip-raw?name=%s&entry=%s" % (
-        port, quote(zip_name, safe=""), quote(entry, safe=""))
+    url = "http://127.0.0.1:%d/api/zip-raw?name=%s&entry=%s&it=%s" % (
+        port, quote(zip_name, safe=""), quote(entry, safe=""), INTERNAL_TOKEN)
     dur = 0.0
     target = src_path or url
     try:
@@ -1195,11 +1274,19 @@ def probe_video_duration(zip_name, entry, port, src_path=None):
     except Exception:
         dur = 0.0
     if dur > 0 and key:
+        if len(_DURATION_CACHE) >= _DURATION_CACHE_MAX:
+            _DURATION_CACHE.pop(next(iter(_DURATION_CACHE)))
         _DURATION_CACHE[key] = dur
     return dur
 
+def _token_key(token):
+    """令牌在内存/磁盘上只以 sha256 摘要出现：data 目录泄露时不会直接交出有效会话"""
+    return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+
+
 def load_access_tokens():
-    """启动时把登录令牌读回来，避免重启后所有人都被踢下线。"""
+    """启动时把登录令牌读回来，避免重启后所有人都被踢下线。
+    兼容旧版明文格式（首次加载时顺手哈希化）。"""
     try:
         with open(TOKENS_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -1215,7 +1302,8 @@ def load_access_tokens():
             except (TypeError, ValueError):
                 continue
             if exp > now:
-                _ACCESS_TOKENS[str(k)] = exp
+                key = _token_key(k)
+                _ACCESS_TOKENS[key] = exp
 
 
 def save_access_tokens():
@@ -1242,7 +1330,7 @@ def issue_access_token():
     with _ACCESS_TOKENS_LOCK:
         for k in [k for k, exp in _ACCESS_TOKENS.items() if exp < now]:
             _ACCESS_TOKENS.pop(k, None)
-        _ACCESS_TOKENS[token] = now + ACCESS_KEY_TTL
+        _ACCESS_TOKENS[_token_key(token)] = now + ACCESS_KEY_TTL
         _save_access_tokens_locked()
     return token
 
@@ -1250,12 +1338,13 @@ def issue_access_token():
 def check_access_token(token):
     if not token:
         return False
+    key = _token_key(token)
     with _ACCESS_TOKENS_LOCK:
-        exp = _ACCESS_TOKENS.get(token)
+        exp = _ACCESS_TOKENS.get(key)
         if not exp:
             return False
         if exp < time.time():
-            _ACCESS_TOKENS.pop(token, None)
+            _ACCESS_TOKENS.pop(key, None)
             return False
         return True
 
@@ -1285,6 +1374,45 @@ def json_response(handler, obj, status=200):
             handler.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
             pass
+
+
+# ---------------------------- Range 解析（send_file / zip 条目 / zip-raw 共用） ----------------------------
+class _RangeInvalid(Exception):
+    """Range 头语法不合法 —— 惯例是当作没有 Range（跟 nginx 一样回 200 全量）"""
+
+
+class _RangeUnsat(Exception):
+    """语法合法但无法满足（start 越界 / 倒挂 / -0）—— RFC 7233 要求回 416"""
+
+
+def parse_range(rh, size):
+    """解析单区间 Range 头，返回 (start, end, partial)。
+    多区间（含逗号）降级为全量；语法错误抛 _RangeInvalid（调用方忽略，回 200）；
+    无法满足抛 _RangeUnsat（调用方回 416 + Content-Range: bytes */size）。"""
+    rh = (rh or "").strip()
+    if not rh.startswith("bytes=") or "," in rh:
+        return 0, max(0, size - 1), False
+    spec = rh[6:].strip()
+    try:
+        if spec.startswith("-"):
+            suffix = int(spec[1:])
+            if suffix <= 0:                     # bytes=-0 是无效区间
+                raise _RangeUnsat()
+            return max(0, size - suffix), size - 1, True
+        if "-" not in spec:
+            raise _RangeInvalid()
+        a, b = spec.split("-", 1)
+        start = int(a)
+        if start >= size:
+            raise _RangeUnsat()
+        end = int(b) if b else size - 1
+        if end < start:
+            raise _RangeUnsat()
+        return start, min(end, size - 1), True
+    except (_RangeInvalid, _RangeUnsat):
+        raise
+    except (ValueError, IndexError):
+        raise _RangeInvalid()
 
 
 def clean_component(name, max_len=140):
@@ -1461,16 +1589,22 @@ def get_lan_ips():
     ips = set()
     # UDP connect 不会真的发包，但能取到默认出口网卡地址
     for target in ("8.8.8.8", "223.5.5.5"):
+        s = None
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.settimeout(0.4)
             s.connect((target, 80))
             ip = s.getsockname()[0]
-            s.close()
             if ip and not ip.startswith("127."):
                 ips.add(ip)
         except OSError:
             pass
+        finally:
+            if s is not None:                  # 网络抖动时别把 fd 留着漏
+                try:
+                    s.close()
+                except OSError:
+                    pass
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             ip = info[4][0]
@@ -1495,6 +1629,138 @@ def human_size(num):
 # --------------------------------------------------------------------------
 # HTTP Handler
 # --------------------------------------------------------------------------
+# ---------------------------- multipart/form-data 解析 ----------------------------
+# 标准库 cgi 在 3.11 弃用、3.13 移除；这里自带一个流式解析器：
+#   * 文件部件写临时文件（可 seek），普通字段留内存（每字段上限 1MB）
+#   * 部件数有上限（MAX_PARTS），防止百万小部件把 zip/内存打爆
+# 参考实现思路：RFC 7578 + Python 旧 cgi 模块的流式行为。
+MAX_PARTS = 2000
+_MP_FIELD_MAX = 1024 * 1024
+
+
+def _mp_header(head_bytes):
+    """从部件头里拿 Content-Disposition 的 name / filename"""
+    name, filename = "", None
+    text = head_bytes.decode("utf-8", "replace")
+    for line in text.split("\r\n"):
+        if not line.lower().startswith("content-disposition:"):
+            continue
+        m_star = re.search(r"filename\*\s*=\s*(?:utf-8|UTF-8)''([^;\r\n]+)", line)
+        if m_star:                            # RFC 5987 风格的 UTF-8 文件名
+            filename = unquote(m_star.group(1))
+        else:
+            m = re.search(r'filename\s*=\s*"((?:[^"\\]|\\.)*)"', line)
+            if m:
+                filename = re.sub(r"\\(.)", r"\1", m.group(1))
+        m2 = re.search(r'\bname\s*=\s*"((?:[^"\\]|\\.)*)"', line)
+        if m2:
+            name = re.sub(r"\\(.)", r"\1", m2.group(1))
+        break
+    return name, filename
+
+
+class _MultipartReader:
+    """流式 multipart 读取器：boundary 可以跨读取块，数据不落内存。"""
+
+    def __init__(self, fp, boundary, length):
+        self.fp = fp
+        self.remaining = length             # 还没收的 body 字节数
+        self.buf = b""
+        self.boundary = b"--" + boundary
+        self.delim = b"\r\n--" + boundary   # 部件数据的真正终止符
+
+    def _read_more(self):
+        if self.remaining <= 0:
+            return False
+        chunk = self.fp.read(min(1 << 20, self.remaining))
+        if not chunk:
+            self.remaining = 0
+            return False
+        self.remaining -= len(chunk)
+        self.buf += chunk
+        return True
+
+    def _read_at_least(self, n):
+        while len(self.buf) < n:
+            if not self._read_more():
+                return False
+        return True
+
+    def _take_until(self, token, emit):
+        """把 token 之前的所有数据交给 emit；找得到返回 True，流提前结束返回 False。"""
+        tail = len(token) - 1
+        while True:
+            idx = self.buf.find(token)
+            if idx >= 0:
+                emit(self.buf[:idx])
+                self.buf = self.buf[idx + len(token):]
+                return True
+            if len(self.buf) > tail:
+                keep = self.buf[len(self.buf) - tail:] if tail else b""
+                emit(self.buf[:len(self.buf) - tail])
+                self.buf = keep
+            if not self._read_more():
+                return False
+
+
+def parse_multipart(fp, ctype, length, max_parts=MAX_PARTS, field_max=_MP_FIELD_MAX):
+    """解析 multipart/form-data 请求体。
+    返回 (fields: {name: [value, ...]}, files: [{name, filename, path}, ...])。
+    文件部件已写盘（path，未占用句柄，调用方用完自行 os.remove）。
+    格式错误抛 ValueError（临时文件已清理）。"""
+    m = re.search(r'boundary="?([^";,]+)"?', ctype or "", re.I)
+    if not m:
+        raise ValueError("缺少 boundary")
+    try:
+        boundary = m.group(1).encode("latin-1")
+    except UnicodeEncodeError:
+        raise ValueError("boundary 编码异常")
+    rd = _MultipartReader(fp, boundary, length)
+    if not rd._take_until(rd.boundary, lambda b: None):
+        raise ValueError("找不到 boundary")
+    fields = {}
+    files = []
+    tmp_paths = []
+    try:
+        while True:
+            if not rd._read_at_least(2):
+                break                        # 流结束（宽容：没有终结 boundary 也算完）
+            if rd.buf[:2] == b"--":
+                break                        # --boundary-- 正常收尾
+            if rd.buf[:2] != b"\r\n":
+                raise ValueError("boundary 后的格式不对")
+            rd.buf = rd.buf[2:]
+            head = bytearray()
+            if not rd._take_until(b"\r\n\r\n", head.extend):
+                raise ValueError("部件头不完整")
+            name, filename = _mp_header(bytes(head))
+            if filename is not None:
+                if len(files) + 1 > max_parts:
+                    raise ValueError("部件数超过上限（%d）" % max_parts)
+                tmp_path = os.path.join(TMP_DIR, "up_%s.part" % uuid.uuid4().hex)
+                tmp_paths.append(tmp_path)
+                # 写完就关句柄：几千个小文件同时打开会把 fd 打爆
+                with open(tmp_path, "wb") as tf:
+                    if not rd._take_until(rd.delim, tf.write):
+                        raise ValueError("上传被截断")
+                files.append({"name": name, "filename": filename, "path": tmp_path})
+            else:
+                vals = bytearray()
+                if not rd._take_until(rd.delim, vals.extend):
+                    raise ValueError("字段不完整")
+                if len(vals) > field_max:
+                    raise ValueError("字段值过大")
+                fields.setdefault(name or "", []).append(vals.decode("utf-8", "replace"))
+    except Exception:
+        for p in tmp_paths:                  # 半途失败：把已落盘的临时文件清干净
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        raise
+    return fields, files
+
+
 class FailGuard:
     """按 IP 记录失败次数，超限锁定；成功后清零"""
 
@@ -1506,11 +1772,12 @@ class FailGuard:
         self.records = {}   # ip -> {"count": n, "first": ts, "until": ts}
 
     def _ip(self, handler):
-        for h in ("CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"):
-            v = (handler.headers.get(h) or "").strip()
-            if v:
-                return v.split(",")[0].strip()
-        return handler.client_address[0]
+        # 与 security.real_ip 同一套信任规则：直连方是公网时不信任何转发头，
+        # 防止直连用户伪造 X-Forwarded-For 轮换着绕过失败锁定。
+        try:
+            return security.real_ip(handler.client_address[0], handler.headers)[0]
+        except Exception:
+            return handler.client_address[0]
 
     def locked_for(self, ip):
         now = time.time()
@@ -1790,7 +2057,9 @@ def verify_captcha(token, answer):
 ADMIN_GUARD = FailGuard(max_fails=15, lock_seconds=3600)
 DELETE_GUARD = FailGuard(max_fails=15, lock_seconds=3600)
 
-ACCESS_PUBLIC_EXACT = {"/", "/index.html", "/favicon.ico", "/admin", "/admin.html", "/diag", "/access-login", "/api/zip-raw"}
+ACCESS_PUBLIC_EXACT = {"/", "/index.html", "/favicon.ico", "/admin", "/admin.html", "/diag", "/api/zip-raw"}
+# 注：/api/zip-raw 在集合里只表示「不需要访问密钥 Cookie」—— 它真正的门禁是
+# INTERNAL_TOKEN（见上方定义）；/access-login 只接受 POST 表单，GET 侧不该存在。
 ACCESS_PUBLIC_PREFIX = ("/static/", "/api/access/", "/api/admin/", "/dl/", "/dz/")
 
 
@@ -1809,6 +2078,7 @@ def reject_if_blacklisted(handler, path):
     rec = blacklist_check(device_id_of(handler), client_ip_of(handler))
     if not rec:
         return False
+    handler._close_if_body_pending()     # 提前回包前先标记断连（POST 时请求体还挂着）
     json_response(handler, {
         "ok": False,
         "error": "此设备因多次异常尝试已被封禁，如需恢复访问请联系管理员",
@@ -1875,7 +2145,7 @@ def active_snapshot(include_devices=False):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "NBFileStation/" + APP_VERSION
-    timeout = 300
+    timeout = 60            # 空闲 keep-alive 的读超时：300 秒太宽（slowloris 式占线程），60 够用
 
     def setup(self):
         super().setup()
@@ -1884,6 +2154,24 @@ class Handler(BaseHTTPRequestHandler):
             self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
         except OSError:
             pass
+
+    def handle(self):
+        # 并发连接上限（防线程/内存被打爆）：超量直接 503 并断连
+        if not _CONN_SEM.acquire(blocking=False):
+            try:
+                self.send_response(503)
+                self.send_header("Retry-After", "5")
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+            except Exception:
+                pass
+            return
+        try:
+            super().handle()
+        finally:
+            _CONN_SEM.release()
 
     # ---------------------------- 基础响应 ----------------------------
     def log_message(self, fmt, *args):
@@ -1910,11 +2198,32 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/upload/status":
             return
+        # 控制台行不打印查询串（里面有验证码 token / pid / 内部门令）
+        if args and isinstance(args[0], str) and " " in args[0]:
+            try:
+                req_line = args[0]
+                method, rest = req_line.split(" ", 1)
+                url_part = rest.split(" ", 1)[0]
+                if "?" in url_part:
+                    url_part = url_part.split("?", 1)[0]
+                args = tuple([method + " " + url_part] + list(args[1:]))
+            except Exception:
+                pass
         print("[%s] %s %s" % (time.strftime("%H:%M:%S"), getattr(self, "_sec_ip", self.client_address[0]), fmt % args))
 
     def send_response(self, code, message=None):
         self._sec_status = int(code)
         super().send_response(code, message)
+        # 全局安全响应头（nginx/Caddy 同款基线）：所有响应统一带
+        try:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            if self.close_connection:
+                # 请求体没消费就要断连的响应，把意图告诉客户端，别让对方误以为还能复用
+                self.send_header("Connection", "close")
+        except Exception:
+            pass
 
     # ---------------------------- 安全与访问控制 ----------------------------
     # 管理端（/admin、/api/admin/*）和静态资源永远不受维护模式/IP 黑名单影响，
@@ -1938,15 +2247,16 @@ class Handler(BaseHTTPRequestHandler):
     def security_guard(self, path):
         """拦截判断：返回 True 表示已经响应过了，调用方直接 return"""
         try:
-            ip, chain = security.real_ip(self.client_address[0], self.headers)
+            ip, chain, fwd = security.real_ip(self.client_address[0], self.headers)
         except Exception:
-            ip, chain = self.client_address[0], ""
+            ip, chain, fwd = self.client_address[0], "", False
         self._sec_ip = ip
         self._sec_chain = chain
         if self._is_admin_path(path) or path.startswith("/static/") or path == "/favicon.ico":
             return False
         on, msg, wl = security.maintenance_state()
-        if on and not security.is_whitelisted(ip, wl):
+        # forwarded=True 表示 IP 来自请求头（可被客户端伪造），不享受回环白名单特权
+        if on and not security.is_whitelisted(ip, wl, forwarded=fwd):
             self._sec_blocked = "maintenance"
             self._send_security_page(503, security.maintenance_html(msg))
             return True
@@ -1974,32 +2284,17 @@ class Handler(BaseHTTPRequestHandler):
             content_type = "video/mp4"
 
         range_header = self.headers.get("Range", "")
-        start, end = 0, size - 1
-        partial = False
-        if range_header.startswith("bytes=") and "," not in range_header:
-            spec = range_header[6:].strip()
-            try:
-                if spec.startswith("-"):
-                    suffix = int(spec[1:])
-                    if suffix > 0:
-                        start = max(0, size - suffix)
-                        end = size - 1
-                        partial = True
-                elif "-" in spec:
-                    a, b = spec.split("-", 1)
-                    start = int(a)
-                    end = int(b) if b else size - 1
-                    end = min(end, size - 1)
-                    if start >= size:
-                        self.send_response(416)
-                        self.send_header("Content-Range", "bytes */%d" % size)
-                        self.send_header("Content-Length", "0")
-                        self.end_headers()
-                        fp.close()
-                        return
-                    partial = True
-            except ValueError:
-                start, end, partial = 0, size - 1, False
+        try:
+            start, end, partial = parse_range(range_header, size)
+        except _RangeUnsat:
+            self.send_response(416)
+            self.send_header("Content-Range", "bytes */%d" % size)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            fp.close()
+            return
+        except _RangeInvalid:
+            start, end, partial = 0, size - 1, False
         length = max(0, end - start + 1)
 
         self.send_response(206 if partial else 200)
@@ -2010,7 +2305,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
         if download_name:
             ascii_fallback = download_name.encode("ascii", "replace").decode("ascii")
-            ascii_fallback = ascii_fallback.replace('"', "_").replace("?", "_")
+            ascii_fallback = ascii_fallback.replace('"', "_").replace("?", "_").replace("\r", "").replace("\n", "")
             self.send_header(
                 "Content-Disposition",
                 'attachment; filename="%s"; filename*=UTF-8\'\'%s'
@@ -2056,30 +2351,43 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             zf = open_zip(zfull)
-            info = zf.getinfo(entry)
-        except (KeyError, OSError, zipfile.BadZipFile):
+        except (OSError, zipfile.BadZipFile):
             self.send_error(404)
+            return
+        try:
+            info = zf.getinfo(entry)
+        except KeyError:
+            try:
+                zf.close()               # 404 路径也要把句柄关掉，扫一遍文件名就能把 fd 耗光
+            except Exception:
+                pass
+            self.send_error(404)
+            return
+        except (ValueError, RuntimeError, NotImplementedError) as exc:
+            # 加密条目没密码 / 解密失败：干净的 403，而不是未接住的 500 断连
+            try:
+                zf.close()
+            except Exception:
+                pass
+            json_response(self, {"ok": False, "error": str(exc) or "这个文件需要密码",
+                                 "code": "need_password"}, 403)
             return
 
         size = info.file_size
-        start, end, partial = 0, size - 1, False
-        rh = self.headers.get("Range", "")
-        if rh.startswith("bytes=") and "," not in rh:
-            spec = rh[6:].strip()
+        try:
+            start, end, partial = parse_range(self.headers.get("Range", ""), size)
+        except _RangeUnsat:
             try:
-                if spec.startswith("-"):
-                    suffix = int(spec[1:])
-                    if suffix > 0:
-                        start = max(0, size - suffix)
-                        partial = True
-                elif "-" in spec:
-                    a, b = spec.split("-", 1)
-                    start = int(a)
-                    end = int(b) if b else size - 1
-                    end = min(end, size - 1)
-                    partial = True
-            except ValueError:
-                start, end, partial = 0, size - 1, False
+                zf.close()
+            except Exception:
+                pass
+            self.send_response(416)
+            self.send_header("Content-Range", "bytes */%d" % size)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        except _RangeInvalid:
+            start, end, partial = 0, size - 1, False
         length = max(0, end - start + 1)
 
         kind = preview_kind(entry)
@@ -2127,13 +2435,23 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
             src.close()
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError,
+                OSError, ValueError, RuntimeError):   # 密码错/中途解密失败：停止推送即可，别让 500 断连
             pass
         finally:
             try:
                 zf.close()
             except Exception:
                 pass
+
+    def _close_if_body_pending(self):
+        """在请求体还没消费掉的情况下就要提前回包：必须断连，
+        否则剩下的 body 会被当成下一条请求行（keep-alive 错位）。"""
+        try:
+            if int(self.headers.get("Content-Length", "0") or 0) > 0:
+                self.close_connection = True
+        except ValueError:
+            self.close_connection = True
 
     # ---------------------------- GET ----------------------------
     def do_GET(self):
@@ -2143,6 +2461,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.security_guard(path):
             return
         if reject_if_blacklisted(self, path):
+            self._close_if_body_pending()
             return
         touch_active(self)
         if path == "/diag":
@@ -2253,6 +2572,7 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             json_response(self, active_snapshot(include_devices=authorized))
             return
         if needs_access(path) and not check_access_token(access_token_from_headers(self.headers)):
+            self._close_if_body_pending()
             json_response(self, {"ok": False, "error": "需要访问密钥", "code": "need_access"}, 401)
             return
 
@@ -2282,8 +2602,7 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             return
         if path == "/favicon.ico":
             self.send_response(204)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+            self.end_headers()           # RFC 9110：204 不得携带 Content-Length
             return
         if path == "/admin" or path == "/admin.html":
             self.send_file(os.path.join(STATIC_DIR, "admin.html"))
@@ -2293,12 +2612,10 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             json_response(self, {"ok": True, "window": win, "expires_in": left})
             return
         if path == "/api/admin/security":
-            auth = self.headers.get("Authorization", "")
-            token = auth[7:].strip() if auth.startswith("Bearer ") else ""
-            if not check_admin_token(token):
+            if not self._admin_authed():
                 json_response(self, {"ok": False, "error": "未登录或登录已过期"}, 401)
                 return
-            ip, chain = security.real_ip(self.client_address[0], self.headers)
+            ip, chain, _fwd = security.real_ip(self.client_address[0], self.headers)
             on, msg, wl = security.maintenance_state()
             json_response(self, {
                 "ok": True,
@@ -2310,9 +2627,7 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             })
             return
         if path == "/api/admin/security/logs":
-            auth = self.headers.get("Authorization", "")
-            token = auth[7:].strip() if auth.startswith("Bearer ") else ""
-            if not check_admin_token(token):
+            if not self._admin_authed():
                 json_response(self, {"ok": False, "error": "未登录或登录已过期"}, 401)
                 return
             qsl = parse_qs(parsed.query)
@@ -2330,9 +2645,7 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                                  "stats": security.log_stats()})
             return
         if path == "/api/admin/key":
-            auth = self.headers.get("Authorization", "")
-            token = auth[7:].strip() if auth.startswith("Bearer ") else ""
-            if not check_admin_token(token):
+            if not self._admin_authed():
                 json_response(self, {"ok": False, "error": "未登录或登录已过期"}, 401)
                 return
             _k, win, left = refresh_key()
@@ -2344,17 +2657,13 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             })
             return
         if path == "/api/admin/access-key":
-            auth = self.headers.get("Authorization", "")
-            token = auth[7:].strip() if auth.startswith("Bearer ") else ""
-            if not check_admin_token(token):
+            if not self._admin_authed():
                 json_response(self, {"ok": False, "error": "未登录或登录已过期"}, 401)
                 return
             json_response(self, {"ok": True, "access_key": get_access_key(), "fixed": True})
             return
         if path == "/api/admin/blacklist":
-            auth = self.headers.get("Authorization", "")
-            token = auth[7:].strip() if auth.startswith("Bearer ") else ""
-            if not check_admin_token(token):
+            if not self._admin_authed():
                 json_response(self, {"ok": False, "error": "未登录"}, 401)
                 return
             with BLACKLIST_LOCK:
@@ -2487,39 +2796,60 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             self.send_file(fp)
             return
         if path == "/api/zip-raw":
-            # 只给本机 ffmpeg 用的原始条目服务（支持 Range，便于 -ss 快速跳转）
+            # 只给本机 ffmpeg/ffprobe 用的原始条目服务（支持 Range，便于 -ss 快速跳转）。
+            # 门禁有两道：本机对端 + 每次启动随机的 INTERNAL_TOKEN（走 frp 隧道时公网用户
+            # 的对端也是 127.0.0.1，光靠 IP 判断等于敞开）。
             if self.client_address[0] not in ("127.0.0.1", "::1"):
                 self.send_error(403)
                 return
             qsr = parse_qs(parsed.query)
+            if not hmac.compare_digest((qsr.get("it") or [""])[0], INTERNAL_TOKEN):
+                self.send_error(403)
+                return
             zname = (qsr.get("name") or [""])[0]
             entry = (qsr.get("entry") or [""])[0]
             zfull = safe_zip_path(zname)
             if not zfull or not entry:
                 self.send_error(404)
                 return
+            zf = None
             try:
                 zf = open_zip(zfull)
                 info = zf.getinfo(entry)
             except (KeyError, OSError, zipfile.BadZipFile):
+                if zf is not None:
+                    try:
+                        zf.close()      # 404 路径同样要关句柄，别把 fd 漏掉
+                    except Exception:
+                        pass
                 self.send_error(404)
                 return
             size = info.file_size
-            start, end = 0, size - 1
-            partial = False
-            rh = self.headers.get("Range", "")
-            if rh.startswith("bytes=") and "," not in rh:
-                spec = rh[6:].strip()
+            try:
+                start, end, partial = parse_range(self.headers.get("Range", ""), size)
+            except _RangeUnsat:
                 try:
-                    if "-" in spec:
-                        a, b = spec.split("-", 1)
-                        start = int(a) if a else 0
-                        end = int(b) if b else size - 1
-                        end = min(end, size - 1)
-                        partial = True
-                except ValueError:
-                    start, end, partial = 0, size - 1, False
+                    zf.close()
+                except Exception:
+                    pass
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */%d" % size)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            except _RangeInvalid:
+                start, end, partial = 0, size - 1, False
             length = max(0, end - start + 1)
+            # 先把流打开：加密条目会在这里报错，赶在发响应头之前处理成干净的 403
+            try:
+                src = zf.open(info) if not (info.flag_bits & 0x1) else _zip_raise_encrypted()
+            except (RuntimeError, ValueError):
+                try:
+                    zf.close()
+                except Exception:
+                    pass
+                self.send_error(403, "Encrypted entry")
+                return
             self.send_response(206 if partial else 200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(length))
@@ -2527,8 +2857,17 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             if partial:
                 self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
             self.end_headers()
+            if self.command == "HEAD":
+                try:
+                    src.close()
+                except Exception:
+                    pass
+                try:
+                    zf.close()
+                except Exception:
+                    pass
+                return
             try:
-                src = zf.open(info)
                 if start > 0:
                     src.seek(start)
                 remaining = length
@@ -2542,6 +2881,10 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                 pass
             finally:
+                try:
+                    src.close()
+                except Exception:
+                    pass
                 try:
                     zf.close()
                 except Exception:
@@ -2602,79 +2945,105 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                 json_response(self, {"ok": False, "error": str(exc)}, 400)
                 return
             ff = _ffmpeg_path()
-            tail = [ "-vf", "scale=-2:480,fps=24",
-                     "-pix_fmt", "yuv420p",
-                     "-profile:v", "main", "-level", "4.0",
-                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "34",
-                     "-c:a", "aac", "-b:a", "48k", "-ac", "1",
-                     "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-                     "-f", "mp4", "pipe:1"]
-            stop = {"v": False}
-            if dec_path:
-                # 解密后的本地文件：直接用它当输入，seek 又快又准
-                cmd = [ff, "-hide_banner", "-loglevel", "error"]
-                if start_at > 0:
-                    cmd += ["-ss", "%.3f" % start_at]
-                cmd += ["-i", dec_path] + tail
-                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                        bufsize=0)
-            elif start_at > 0:
-                port = self.server.server_address[1]
-                raw_url = "http://127.0.0.1:%d/api/zip-raw?name=%s&entry=%s" % (
-                    port, quote(zname, safe=""), quote(entry, safe=""))
-                cmd = [ff, "-hide_banner", "-loglevel", "error",
-                       "-ss", "%.3f" % start_at, "-i", raw_url] + tail
-                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                        bufsize=0)
-            else:
-                cmd = [ff, "-hide_banner", "-loglevel", "error", "-i", "pipe:0"] + tail
-                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                        bufsize=0)
-
-                def _feed():
-                    try:
-                        with open_zip(zfull) as zf2:
-                            with zf2.open(zf2.getinfo(entry)) as src2:
-                                while not stop["v"]:
-                                    buf = src2.read(1 << 20)
-                                    if not buf:
-                                        break
-                                    proc.stdin.write(buf)
-                    except (BrokenPipeError, OSError):
-                        pass
-                    finally:
-                        try:
-                            proc.stdin.close()
-                        except Exception:
-                            pass
-                    stop["v"] = True
-
-                threading.Thread(target=_feed, daemon=True).start()
-            self.send_response(200)
-            self.send_header("Content-Type", "video/mp4")
-            self.send_header("Transfer-Encoding", "chunked")
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
+            if self.command == "HEAD":
+                # HEAD 不需要真的转码（转了也是扔掉，白烧 CPU）：验证过条目存在后直接给无体的 200
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            if not _FF_SEM.acquire(timeout=10):
+                json_response(self, {"ok": False, "error": "并发转码已达上限，请稍后再试"}, 503)
+                return
             try:
-                while True:
-                    chunk = proc.stdout.read(65536)
-                    if not chunk:
-                        break
-                    self.wfile.write(b"%X\r\n" % len(chunk) + chunk + b"\r\n")
-                    self.wfile.flush()
-                self.wfile.write(b"0\r\n\r\n")
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                pass
-            finally:
-                stop["v"] = True
+                tail = [ "-vf", "scale=-2:480,fps=24",
+                         "-pix_fmt", "yuv420p",
+                         "-profile:v", "main", "-level", "4.0",
+                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "34",
+                         "-c:a", "aac", "-b:a", "48k", "-ac", "1",
+                         "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                         "-f", "mp4", "pipe:1"]
+                stop = {"v": False}
                 try:
-                    proc.kill()
-                except Exception:
+                    if dec_path:
+                        # 解密后的本地文件：直接用它当输入，seek 又快又准
+                        cmd = [ff, "-hide_banner", "-loglevel", "error"]
+                        if start_at > 0:
+                            cmd += ["-ss", "%.3f" % start_at]
+                        cmd += ["-i", dec_path] + tail
+                        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                                bufsize=0)
+                    elif start_at > 0:
+                        port = self.server.server_address[1]
+                        raw_url = "http://127.0.0.1:%d/api/zip-raw?name=%s&entry=%s&it=%s" % (
+                            port, quote(zname, safe=""), quote(entry, safe=""), INTERNAL_TOKEN)
+                        cmd = [ff, "-hide_banner", "-loglevel", "error",
+                               "-ss", "%.3f" % start_at, "-i", raw_url] + tail
+                        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                                bufsize=0)
+                    else:
+                        cmd = [ff, "-hide_banner", "-loglevel", "error", "-i", "pipe:0"] + tail
+                        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                                bufsize=0)
+
+                        def _feed():
+                            try:
+                                with open_zip(zfull) as zf2:
+                                    with zf2.open(zf2.getinfo(entry)) as src2:
+                                        while not stop["v"]:
+                                            buf = src2.read(1 << 20)
+                                            if not buf:
+                                                break
+                                            proc.stdin.write(buf)
+                            except (BrokenPipeError, OSError):
+                                pass
+                            finally:
+                                try:
+                                    proc.stdin.close()
+                                except Exception:
+                                    pass
+                            stop["v"] = True
+
+                        threading.Thread(target=_feed, daemon=True).start()
+                except FileNotFoundError:
+                    json_response(self, {"ok": False, "error": "服务器没装 ffmpeg，无法转码播放，请直接下载"}, 500)
+                    return
+                except OSError:
+                    json_response(self, {"ok": False, "error": "转码进程启动失败，请直接下载"}, 500)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if self.command == "HEAD":
+                    return
+                try:
+                    while True:
+                        chunk = proc.stdout.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(b"%X\r\n" % len(chunk) + chunk + b"\r\n")
+                        self.wfile.flush()
+                    self.wfile.write(b"0\r\n\r\n")
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     pass
-            return
+                finally:
+                    stop["v"] = True
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=5)      # 杀完要收尸，不然僵尸进程会堆着
+                    except Exception:
+                        pass
+                return
+            finally:
+                _FF_SEM.release()
         if path == "/api/zip-file":
             qsz = parse_qs(parsed.query)
             zname = (qsz.get("name") or [""])[0]
@@ -2686,11 +3055,20 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             if not zfull or not entry:
                 self.send_error(404)
                 return
+            zf = None
             try:
                 zf = open_zip(zfull)
                 info = zf.getinfo(entry)
             except (KeyError, OSError, zipfile.BadZipFile):
+                if zf is not None:
+                    try:
+                        zf.close()
+                    except Exception:
+                        pass
                 self.send_error(404)
+                return
+            except (ValueError, RuntimeError, NotImplementedError):
+                self.send_error(403, "Need password")
                 return
             if (info.flag_bits & 0x1) and not pwd:
                 try:
@@ -2736,27 +3114,25 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             if not ctype:
                 ext = os.path.splitext(entry)[1].lower()
                 ctype = mimetypes.guess_type("x" + ext)[0] or "application/octet-stream"
+            # 源站 XSS 防线：HTML / SVG 都是可带脚本的主动内容，直接打开会在站点源下执行；
+            # 给响应加 CSP sandbox（直接导航时无脚本、无同源权限；沙箱 iframe 里本就无脚本）。
+            sandbox_csp = want_html or ctype.startswith("image/svg+xml")
             if want_html:
                 ctype = "text/html; charset=utf-8"
-            start, end = 0, size - 1
-            partial = False
-            rh = self.headers.get("Range", "")
-            if rh.startswith("bytes=") and "," not in rh:
-                spec = rh[6:].strip()
+            try:
+                start, end, partial = parse_range(self.headers.get("Range", ""), size)
+            except _RangeUnsat:
                 try:
-                    if spec.startswith("-"):
-                        suffix = int(spec[1:])
-                        if suffix > 0:
-                            start = max(0, size - suffix)
-                            partial = True
-                    elif "-" in spec:
-                        a, b = spec.split("-", 1)
-                        start = int(a)
-                        end = int(b) if b else size - 1
-                        end = min(end, size - 1)
-                        partial = True
-                except ValueError:
-                    start, end, partial = 0, size - 1, False
+                    zf.close()
+                except Exception:
+                    pass
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */%d" % size)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            except _RangeInvalid:
+                start, end, partial = 0, size - 1, False
             length = max(0, end - start + 1)
             self.send_response(206 if partial else 200)
             self.send_header("Content-Type", ctype)
@@ -2764,8 +3140,17 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             self.send_header("Accept-Ranges", "bytes")
             if partial:
                 self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+            if sandbox_csp:
+                self.send_header("Content-Security-Policy", "sandbox")
+                self.send_header("Content-Disposition", "inline")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
+            if self.command == "HEAD":
+                try:
+                    zf.close()
+                except Exception:
+                    pass
+                return
             try:
                 src = zip_open_member(zf, info, pwd)
                 if start > 0:
@@ -2778,7 +3163,8 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
                 src.close()
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError,
+                    OSError, ValueError, RuntimeError):
                 pass
             finally:
                 try:
@@ -2881,16 +3267,18 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
         path = parsed.path
         if self.security_guard(path):
             return
+        if reject_if_blacklisted(self, path):
+            self._close_if_body_pending()
+            return
+        touch_active(self)
         if path == "/access-login":
             self.handle_login_form()
             return
-        if reject_if_blacklisted(self, path):
-            return
-        touch_active(self)
         if path == "/api/access/verify":
             self.handle_access_verify()
             return
         if needs_access(path) and not check_access_token(access_token_from_headers(self.headers)):
+            self._close_if_body_pending()
             json_response(self, {"ok": False, "error": "需要访问密钥", "code": "need_access"}, 401)
             return
         if path == "/api/upload":
@@ -2920,6 +3308,7 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
         except ValueError:
             length = 0
         if length <= 0 or length > limit:
+            self.close_connection = True      # 请求体没读掉就回包，必须断连，否则下一条请求会错位
             raise ValueError("请求体无效")
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
@@ -2931,6 +3320,8 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
         except ValueError:
             length = 0
         raw = self.rfile.read(min(length, 65536)) if length else b""
+        if length > 65536:
+            self.close_connection = True      # 只读了前 64KB，剩余没消费，直接断连，否则 keep-alive 会错位
         form = parse_qs(raw.decode("utf-8", "replace"))
         token = (form.get("captcha_token") or [""])[0]
         answer = (form.get("captcha_answer") or [""])[0]
@@ -2947,7 +3338,7 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
         tok = issue_access_token()
         self.send_response(302)
         self.send_header("Location", "/")
-        self.send_header("Set-Cookie", "nb_access=%s; Path=/; Max-Age=%d; SameSite=Lax" % (tok, ACCESS_KEY_TTL))
+        self.send_header("Set-Cookie", "nb_access=%s; Path=/; Max-Age=%d; SameSite=Lax; HttpOnly" % (tok, ACCESS_KEY_TTL))
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -3004,7 +3395,7 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Set-Cookie",
-                         "nb_access=%s; Path=/; Max-Age=%d; SameSite=Lax" % (token, ACCESS_KEY_TTL))
+                         "nb_access=%s; Path=/; Max-Age=%d; SameSite=Lax; HttpOnly" % (token, ACCESS_KEY_TTL))
         self.end_headers()
         self.wfile.write(body)
 
@@ -3248,6 +3639,7 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
         except ValueError:
             length = -1
         if length < 0:
+            self.close_connection = True       # chunked 上传不支持：请求体没消费，直接断连
             self.send_response(411)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -3259,48 +3651,31 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                 "error": "文件太大，单次最多 %s" % human_size(MAX_UPLOAD),
             }, 413)
             return
-        if cgi is None:
-            json_response(self, {
-                "ok": False,
-                "error": "当前 Python 缺少 cgi 模块（3.13+ 已移除），请用 3.12 运行，或把 cgi.py 放到程序目录"
-            }, 500)
-            return
         ctype = self.headers.get("Content-Type", "")
         if "multipart/form-data" not in ctype:
+            self.close_connection = True       # 请求体没读就回包 → 断连，避免 keep-alive 错位
             json_response(self, {"ok": False, "error": "必须使用 multipart/form-data 上传"}, 400)
             return
 
         token = ""
-        form = None
+        fields = {}
         file_parts = []
         tmp_zip = None
         try:
-            env = {
-                "REQUEST_METHOD": "POST",
-                "CONTENT_TYPE": ctype,
-                "CONTENT_LENGTH": str(length),
-            }
-            form = cgi.FieldStorage(
-                fp=self.rfile,
-                headers=self.headers,
-                environ=env,
-                keep_blank_values=True,
-            )
-            form = form  # 解析 multipart（FieldStorage 懒解析，通过 keys() 触发）
-            _ = form.keys()
+            try:
+                fields, file_parts = parse_multipart(self.rfile, ctype, length)
+            except ValueError as exc:
+                self.close_connection = True   # 解析中断：读位不确定，直接断连
+                set_status(token or uuid.uuid4().hex, phase="error", percent=0,
+                           error="上传数据解析失败：%s" % exc)
+                json_response(self, {"ok": False, "error": "上传数据解析失败：%s" % exc}, 400)
+                return
 
             def field(name, default=""):
-                if name not in form:
+                vals = fields.get(name)
+                if not vals:
                     return default
-                item = form[name]
-                if isinstance(item, list):
-                    item = item[0]
-                if getattr(item, "file", None) is not None and getattr(item, "filename", None):
-                    return default
-                value = item.value
-                if isinstance(value, bytes):
-                    return value.decode("utf-8", "replace")
-                return str(value)
+                return vals[0]
 
             token = (field("token") or "").strip()
             if not re.match(r"^[A-Za-z0-9_-]{8,64}$", token):
@@ -3324,11 +3699,6 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             except json.JSONDecodeError:
                 dirs_in = []
 
-            if form.list:
-                file_parts = [
-                    p for p in form.list
-                    if getattr(p, "file", None) is not None and getattr(p, "filename", None)
-                ]
             if not file_parts:
                 set_status(token, phase="error", percent=0, error="没有收到文件")
                 json_response(self, {"ok": False, "error": "没有收到文件"}, 400)
@@ -3341,7 +3711,7 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                     raw_paths.append(str(item.get("path", "")) if isinstance(item, dict) else "")
             if not raw_paths or not all(raw_paths):
                 raw_paths = [
-                    getattr(p, "filename", "") or ("file_%d" % (i + 1))
+                    (p.get("filename") or "") or ("file_%d" % (i + 1))
                     for i, p in enumerate(file_parts)
                 ]
 
@@ -3368,10 +3738,9 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                     written = 0
                     try:
                         part = file_parts[0]
-                        part.file.seek(0)
-                        with open(tmp_raw, "wb") as out_f:
+                        with open(part["path"], "rb") as pf, open(tmp_raw, "wb") as out_f:
                             while True:
-                                chunk = part.file.read(1024 * 1024)
+                                chunk = pf.read(1024 * 1024)
                                 if not chunk:
                                     break
                                 out_f.write(chunk)
@@ -3412,7 +3781,6 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             if not zip_stem:
                 zip_stem = clean_zip_stem(os.path.splitext(os.path.basename(safe_paths[0]))[0])
             set_status(token, phase="packing", percent=0, name=zip_stem)
-
             sizes = []
             for i, part in enumerate(file_parts):
                 try:
@@ -3467,8 +3835,6 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                         entries.append((unique_path(arc, used), part))
 
             zip_stem = clean_zip_stem(zip_stem)
-            with ZIP_LOCK:
-                final_name, final_path = unique_zip_name(zip_stem)
             tmp_zip = os.path.join(TMP_DIR, "build_%s.zip" % uuid.uuid4().hex)
 
             written = 0
@@ -3485,17 +3851,17 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                     zi = zipfile.ZipInfo(arcname, date_time=now_date)
                     zi.external_attr = (0o100644 << 16)
                     zi.compress_type = zipfile.ZIP_STORED if ext in STORE_EXTS else zipfile.ZIP_DEFLATED
-                    part.file.seek(0)
-                    with zf.open(zi, "w", force_zip64=True) as dest:
-                        while True:
-                            chunk = part.file.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            dest.write(chunk)
-                            written += len(chunk)
-                            if total_bytes > 0 and index % 3 == 0:
-                                set_status(token, phase="packing",
-                                           percent=min(99, int(written * 100 / total_bytes)))
+                    with open(part["path"], "rb") as pf:
+                        with zf.open(zi, "w", force_zip64=True) as dest:
+                            while True:
+                                chunk = pf.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                dest.write(chunk)
+                                written += len(chunk)
+                                if total_bytes > 0 and index % 3 == 0:
+                                    set_status(token, phase="packing",
+                                               percent=min(99, int(written * 100 / total_bytes)))
                     if total_bytes <= 0:
                         set_status(token, phase="packing", percent=-1)
 
@@ -3536,7 +3902,7 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             traceback.print_exc()
             set_status(token, phase="error", percent=0, error="服务器处理失败")
             try:
-                json_response(self, {"ok": False, "error": "上传失败：%s" % exc}, 500)
+                json_response(self, {"ok": False, "error": "上传失败：服务器内部错误"}, 500)
             except Exception:
                 pass
         finally:
@@ -3546,16 +3912,12 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
                 except OSError:
                     pass
             for part in file_parts:
-                try:
-                    part.file.close()
-                except Exception:
-                    pass
-            if form is not None:
-                try:
-                    if getattr(form, "file", None):
-                        form.file.close()
-                except Exception:
-                    pass
+                p = part.get("path")
+                if p:
+                    try:
+                        os.remove(p)          # 解析器落盘的临时文件，处理完必删
+                    except OSError:
+                        pass
 
     # 兼容 100-continue
     def handle_expect_100(self):
@@ -3693,9 +4055,17 @@ def main():
     if not lan_urls:
         print("   内网地址 : 未检测到内网 IP")
     print("   管理端   : %s/admin" % local_url)
-    print("   管理员口令: %s" % ADMIN_PASSWORD)
-    print("   删除密钥 : %s（每 %d 秒自动更换）" % (key, DELETE_KEY_TTL))
-    print("   访问密钥 : %s（固定，可在管理端修改）" % akey)
+    # 口令/密钥只在交互式终端上显示：后台运行（重定向到日志文件）时打出来等于把秘密落盘
+    try:
+        show_secrets = sys.stdout.isatty()
+    except Exception:
+        show_secrets = False
+    if show_secrets:
+        print("   管理员口令: %s" % ADMIN_PASSWORD)
+        print("   删除密钥 : %s（每 %d 秒自动更换）" % (key, DELETE_KEY_TTL))
+        print("   访问密钥 : %s（固定，可在管理端修改）" % akey)
+    else:
+        print("   管理员口令 / 访问密钥: 见 config.json（非终端运行，不在日志里显示）")
     print("   人机验证 : 已开启（5 位字符，180 秒有效，%s）" % ("PNG 位图" if _HAS_PIL else "SVG 矢量"))
     try:
         sys.stdout.flush()

@@ -253,6 +253,12 @@
           var list = document.getElementById('changelogList');
           var badge = document.getElementById('changelogLatest');
           if (!list) return;
+          // 更新日志是插进 innerHTML 的，版本号 / 日期 / 条目先转义再拼（同 admin.html 的 esc）
+          function esc(s) {
+            return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) {
+              return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
+            });
+          }
           fetch('/static/tools/changelog.json', { cache: 'no-store' })
             .then(function (r) { return r.json(); })
             .then(function (data) {
@@ -264,12 +270,12 @@
               var html = '';
               items.forEach(function (e, idx) {
                 html += '<div class="log-item' + (idx > 2 ? ' log-old' : '') + '">';
-                html += '<div class="log-meta"><span class="log-ver">v' + e.version + '</span>';
+                html += '<div class="log-meta"><span class="log-ver">v' + esc(e.version) + '</span>';
                 if (idx === 0) html += '<span class="log-tag-new">最新</span>';
-                html += '<span class="log-date">' + e.date + '</span></div>';
+                html += '<span class="log-date">' + esc(e.date) + '</span></div>';
                 html += '<ul>';
                 (e.items || []).forEach(function (it) {
-                  html += '<li>' + it + '</li>';
+                  html += '<li>' + esc(it) + '</li>';
                 });
                 html += '</ul></div>';
               });
@@ -549,7 +555,7 @@
           <div class="cap-img" id="captchaBox" aria-label="人机验证图片">
             <img id="captchaImg" alt="人机验证" src="/api/captcha.png?token=__CAPTCHA_URL__">
           </div>
-          <a class="cap-refresh" href="/" title="换一张">↻</a>
+          <a class="cap-refresh" id="captchaRefresh" href="/" title="换一张">↻</a>
         </div>
         <input class="gate-input cap-input" id="captchaInput" name="captcha_answer" type="text"
                maxlength="5" autocomplete="off" autocapitalize="characters" spellcheck="false"

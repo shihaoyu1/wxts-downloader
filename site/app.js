@@ -224,7 +224,8 @@
      提示 / 弹窗
      ------------------------------------------------------------------------ */
   function showToast(message, type, duration) {
-    type = type || "info";
+    // 归一化类型记号：历史调用里有 "ok"/"err"，样式表只有 success/error/info
+    type = type === "ok" ? "success" : type === "err" ? "error" : type || "info";
     duration = duration || 3600;
     var toast = document.createElement("div");
     toast.className = "toast toast-" + type;
@@ -336,6 +337,7 @@
   /* ---------------------------- 访问密钥门禁 ---------------------------- */
   var gate = {
     el: document.getElementById("accessGate"),
+    form: document.getElementById("gateForm"),
     input: document.getElementById("accessKey"),
     btn: document.getElementById("accessEnter"),
     msg: document.getElementById("accessMsg"),
@@ -468,15 +470,27 @@
   }
 
   if (gate.input) {
+    // 拦住原生表单提交：JS 在场时统一走 submitAccessKey（密钥先哈希再发）。
+    // 表单本身保留 POST /access-login 作为「无 JS」回退，按钮 type 不动。
+    if (gate.form) {
+      gate.form.addEventListener("submit", function (e) {
+        e.preventDefault();
+        submitAccessKey();
+      });
+    }
     gate.input.addEventListener("input", function () {
       gate.input.value = gate.input.value.replace(/[^0-9]/g, "").slice(0, 6);
     });
     gate.input.addEventListener("keydown", function (e) {
-      if (e.key === "Enter") submitAccessKey();
+      if (e.key === "Enter") {
+        e.preventDefault();
+        submitAccessKey();
+      }
     });
     gate.btn.addEventListener("click", submitAccessKey);
     if (gate.captchaRefresh) {
-      gate.captchaRefresh.addEventListener("click", function () {
+      gate.captchaRefresh.addEventListener("click", function (ev) {
+        ev.preventDefault();   // 别走 href="/" 整页跳转，换一张图就够
         gate.captchaRefresh.classList.add("is-spinning");
         setTimeout(function () { gate.captchaRefresh.classList.remove("is-spinning"); }, 500);
         if (gate.captchaInput) gate.captchaInput.value = "";
@@ -488,6 +502,7 @@
     if (gate.captchaInput) {
       gate.captchaInput.addEventListener("keydown", function (e) {
         if (e.key === "Enter") {
+          e.preventDefault();
           if (gate.captchaInput.value.trim().length >= 4) gate.input.focus();
           else submitAccessKey();
         }
@@ -762,15 +777,39 @@
     pvBlobUrls = [];
   }
 
+  // 预览期间的请求统一挂在这个控制器上：关掉浮层 / 换选别的文件时把还没下完的都掐掉
+  var pvFetchCtrl = null;
+
+  function pvAbortFetch() {
+    if (pvFetchCtrl) {
+      try { pvFetchCtrl.abort(); } catch (e) {}
+      pvFetchCtrl = null;
+    }
+  }
+
+  function pvSignal() {
+    return pvFetchCtrl ? pvFetchCtrl.signal : undefined;
+  }
+
   function closePreview() {
     pvTeardownStream();
+    pvAbortFetch();
     if (pvEscHandler) {
       document.removeEventListener("keydown", pvEscHandler);
       pvEscHandler = null;
     }
-    pvRevokeBlobs();
     var old = document.querySelector(".pv-overlay");
-    if (old && old.parentNode) old.parentNode.removeChild(old);
+    if (old && old.parentNode) {
+      // 从 DOM 拿掉 ≠ 停止播放：不显式 pause 的话，关掉预览后声音还会继续响
+      var media = old.querySelectorAll("video, audio");
+      for (var i = 0; i < media.length; i++) {
+        try { media[i].pause(); } catch (e) {}
+        try { media[i].removeAttribute("src"); media[i].load(); } catch (e) {}
+      }
+      old.parentNode.removeChild(old);
+    }
+    pvRevokeBlobs();
+    pvClearBlobCache();
   }
 
   // ---- 媒体预览：先把小文件整份下载到内存（Blob），再本地播放 ----
@@ -783,7 +822,12 @@
     wrap.className = "pv-media-wrap";
     var note = document.createElement("div");
     note.className = "pv-note pv-loading";
-    note.textContent = noteText || "正在准备预览…";
+    // 提示文案里的 <br> 拆开用真换行元素拼，避免 textContent 把 <br> 原样显示出来
+    var parts = String(noteText || "正在准备预览…").split("<br>");
+    for (var i = 0; i < parts.length; i++) {
+      if (i) note.appendChild(document.createElement("br"));
+      note.appendChild(document.createTextNode(parts[i]));
+    }
     var prog = document.createElement("div");
     prog.className = "pv-prog";
     var bar = document.createElement("i");
@@ -795,12 +839,25 @@
     return { wrap: wrap, note: note, prog: prog, bar: bar };
   }
 
-  var pvBlobCache = {};   // mediaUrl -> Blob：同一个文件第二次点开就不用再下一遍
+  var pvBlobCache = {};          // mediaUrl -> Blob：同一个文件第二次点开就不用再下一遍
+  var pvBlobCacheBytes = 0;       // 已缓存的字节数（按字节限额，不按条数）
+  var PV_BLOB_CACHE_MAX = 64 * 1024 * 1024;
 
-  async function pvFetchBlob(url, ui) {
+  function pvClearBlobCache() {
+    pvBlobCache = {};
+    pvBlobCacheBytes = 0;
+  }
+
+  async function pvFetchBlob(url, ui, signal) {
     if (pvBlobCache[url]) return pvBlobCache[url];
     var ctrl = typeof AbortController === "function" ? new AbortController() : null;
     var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, 240000);
+    // 外部的 signal（关浮层/换文件时 abort）联动到本请求的超时控制器上，两边任一触发都断流
+    var onAbort = function () { if (ctrl) ctrl.abort(); };
+    if (signal && typeof signal.addEventListener === "function") {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort);
+    }
     try {
       var r = await fetch(url, { cache: "no-store", signal: ctrl ? ctrl.signal : undefined });
       var ct = (r.headers.get("Content-Type") || "").toLowerCase();
@@ -833,12 +890,24 @@
           (total ? " / " + fmtBytes(total) : "") + eta;
       }
       var blob = new Blob(chunks, { type: ct || "application/octet-stream" });
-      var keys = Object.keys(pvBlobCache);
-      if (keys.length > 8) pvBlobCache = {};
-      pvBlobCache[url] = blob;
+      // 按字节限额：超过 64MB 就从最旧的开始扔，而不是清一整份缓存
+      if (!pvBlobCache[url]) {
+        pvBlobCache[url] = blob;
+        pvBlobCacheBytes += blob.size || 0;
+        var keys = Object.keys(pvBlobCache);
+        while (pvBlobCacheBytes > PV_BLOB_CACHE_MAX && keys.length) {
+          var oldest = keys.shift();
+          var oldBlob = pvBlobCache[oldest];
+          if (oldBlob) pvBlobCacheBytes -= oldBlob.size || 0;
+          delete pvBlobCache[oldest];
+        }
+      }
       return blob;
     } finally {
       clearTimeout(timer);
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
     }
   }
 
@@ -1210,7 +1279,7 @@
 
     // ---------- 时长总览：先拿到总时长，进度条才能拖 ----------
     timeLabel.textContent = "00:00 / 读取总时长…";
-    fetch(durUrl, { cache: "no-store" })
+    fetch(durUrl, { cache: "no-store", signal: pvSignal() })
       .then(function (r) { return r.json(); })
       .then(function (j) {
         if (!stage.isConnected) return;
@@ -1259,7 +1328,7 @@
     alt.addEventListener("click", function () {
       pvTeardownStream();
       var ui2 = pvMediaShell(stage, "正在准备 60 秒预览…");
-      pvFetchBlob(mediaUrl, ui2).then(function (blob) {
+      pvFetchBlob(mediaUrl, ui2, pvSignal()).then(function (blob) {
         if (!stage.isConnected) return;
         pvPlayMedia(stage, ui2, blob, zipName, entry.display || entry.name, "video");
       }).catch(function (e) {
@@ -1295,7 +1364,9 @@
 
   function renderPreview(zipName, entry, stage) {
     pvTeardownStream();
+    pvAbortFetch();   // 换选文件：上一条还没下完的请求直接掐掉，别让它回来覆盖新内容
     pvRevokeBlobs();
+    pvFetchCtrl = typeof AbortController === "function" ? new AbortController() : null;
     // 让顶部「下载选中文件」跟着当前选中的条目走
     pvCtx.zipName = zipName;
     pvCtx.entry = entry;
@@ -1318,7 +1389,7 @@
         ? "这个视频很大，只转前 60 秒做预览<br>首次要转码，可能要几十秒…"
         : "正在准备预览…<br>首次要转码，通常几秒到几十秒") + encHint);
       // 转码/读取都在服务端做，fetch 会一直等到第一个字节；这期间上面的提示要留住
-      pvFetchBlob(mediaUrl, ui).then(function (blob) {
+      pvFetchBlob(mediaUrl, ui, pvSignal()).then(function (blob) {
         if (!stage.isConnected) return;
         if (!blob || !blob.size) throw new Error("预览文件是空的");
         pvPlayMedia(stage, ui, blob, zipName, entry.display || entry.name, kind);
@@ -1340,7 +1411,8 @@
       });
       stage.appendChild(img);
     } else if (kind === "pdf") {
-      stage.innerHTML = '<iframe src="' + url + '"></iframe>';
+      // 同 HTML 分支：PDF 也套上空沙箱，跟主页面隔离
+      stage.innerHTML = '<iframe sandbox="" src="' + url + '"></iframe>';
     } else if (kind === "text") {
       if (ext === ".html" || ext === ".htm") {
         // HTML 用沙箱 iframe 打开：脚本不执行，样式能看
@@ -1352,14 +1424,17 @@
         stage.appendChild(frame);
       } else {
         stage.innerHTML = '<pre>读取中…</pre>';
-        fetch(url, { cache: "no-store" })
+        var myCtrl = pvFetchCtrl;
+        fetch(url, { cache: "no-store", signal: pvSignal() })
           .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); })
           .then(function (txt) {
+            if (pvFetchCtrl !== myCtrl) return;   // 期间换选过文件：旧响应直接丢掉
             if (txt.length > 300000) txt = txt.slice(0, 300000) + "\n\n…（内容过长，已截断）";
             stage.innerHTML = '<pre></pre>';
             stage.querySelector("pre").textContent = txt;
           })
           .catch(function (e) {
+            if (pvFetchCtrl !== myCtrl) return;   // 关浮层/换文件触发的 abort，不算真报错
             stage.innerHTML = '<div class="pv-note">这个文件读不出来：' + pvEscape(e.message) + "</div>";
           });
       }
@@ -1375,15 +1450,18 @@
     stage.innerHTML = '<div class="pv-note pv-loading">正在解析文档…</div>';
     var u = "/api/zip-office?name=" + encodeURIComponent(zipName) +
             "&entry=" + encodeURIComponent(entry.name) + (pidq || "");
-    fetch(u, { cache: "no-store" })
+    var myCtrl = pvFetchCtrl;
+    fetch(u, { cache: "no-store", signal: pvSignal() })
       .then(function (r) { return r.json(); })
       .then(function (d) {
+        if (pvFetchCtrl !== myCtrl) return;   // 期间换选过文件：旧响应直接丢掉
         if (!d || !d.ok) throw new Error((d && d.error) || "解析失败");
         if (!stage.isConnected) return;
         stage.innerHTML = "";
         stage.appendChild(pvOfficeView(d));
       })
       .catch(function (e) {
+        if (pvFetchCtrl !== myCtrl) return;   // 关浮层/换文件触发的 abort，不算真报错
         stage.innerHTML = '<div class="pv-note">这个文档预览不了：' + pvEscape(e.message) +
           "<br>可以点下面的「⬇ 下载原文件」用本地软件打开</div>";
       });
@@ -1730,6 +1808,7 @@
         return;
       }
       var d = await r.json();
+      if (!overlay.isConnected) return;   // 等列表的功夫浮层已经关掉：别再往下画列表、发预览请求
       if (!d || !d.ok) throw new Error((d && d.error) || "读取失败");
       var entries = d.entries || [];
       if (!entries.length) {
@@ -1866,7 +1945,11 @@
     return row;
   }
 
+  // 列表请求的序号：并发的两次 loadList 里，旧的那份响应回来就直接丢掉，别覆盖新数据
+  var listSeq = 0;
+
   async function loadList(quiet) {
+    var seq = ++listSeq;
     try {
       var res = await fetch("/api/list", { cache: "no-store" });
       if (res.status === 401) {
@@ -1884,10 +1967,12 @@
       if (!res.ok) throw new Error("HTTP " + res.status);
       var data = await res.json();
       if (!data.ok) throw new Error(data.error || "读取列表失败");
+      if (seq !== listSeq) return;   // 这期间又刷新过一次：旧响应作废
       state.list = Array.isArray(data.items) ? data.items : [];
       renderList();
       updateHomeStats();
     } catch (err) {
+      if (seq !== listSeq) return;   // 旧请求的报错也别盖掉新请求的结果
       if (!quiet) showToast("读取列表失败：" + err.message, "error");
       if (!state.list.length) renderList();
     }

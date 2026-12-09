@@ -3,6 +3,7 @@ package com.wxts.downloader;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
@@ -50,7 +51,7 @@ public class DownloadKeepAliveService extends Service {
                 text = t;
             }
         }
-        Notification n = build(this, text);
+        Notification n = build(this, text, -1);
         try {
             if (Build.VERSION.SDK_INT >= 29) {
                 startForeground(NOTIFY_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
@@ -83,13 +84,13 @@ public class DownloadKeepAliveService extends Service {
         }
     }
 
-    public static void update(Context ctx, String text) {
+    public static void update(Context ctx, String text, int progressMilli) {
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) {
                 return;
             }
-            nm.notify(NOTIFY_ID, build(ctx, text));
+            nm.notify(NOTIFY_ID, build(ctx, text, progressMilli));
         } catch (Throwable ignored) {
         }
     }
@@ -111,7 +112,7 @@ public class DownloadKeepAliveService extends Service {
         }
     }
 
-    private static Notification build(Context ctx, String text) {
+    private static Notification build(Context ctx, String text, int progressMilli) {
         Notification.Builder b;
         if (Build.VERSION.SDK_INT >= 26) {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -131,6 +132,20 @@ public class DownloadKeepAliveService extends Service {
                 .setSmallIcon(android.R.drawable.stat_sys_download)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true);
+        // 进度条：progressMilli<0 表示还在探测大小（转圈）；已知就打实际进度（0~1000，和界面上那条一致）
+        if (progressMilli >= 0) {
+            b.setProgress(1000, Math.max(0, Math.min(1000, progressMilli)), false);
+        } else {
+            b.setProgress(0, 0, true);
+        }
+        // 点通知回 App（targetSdk 34：PendingIntent 必须显式 IMMUTABLE/MUTABLE）
+        try {
+            Intent tap = new Intent(ctx, MainActivity.class);
+            tap.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            b.setContentIntent(PendingIntent.getActivity(ctx, 0, tap,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+        } catch (Throwable ignored) {
+        }
         return b.build();
     }
 }
