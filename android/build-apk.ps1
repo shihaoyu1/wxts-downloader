@@ -11,17 +11,17 @@ $JDK  = if ($env:JAVA_HOME) { $env:JAVA_HOME } else { 'C:\Program Files\Java\jdk
 $IsWin = ($env:OS -eq 'Windows_NT')          # Windows PowerShell 5.1 没有 $IsWindows
 $Exe  = if ($IsWin) { '.exe' } else { '' }
 
-# 相对/拼接路径转换：工程内文件一律用相对路径（aapt2/老 d8 对含中文的绝对路径有 bug，
+# 相对/拼接路径转换（注意别叫 RP：内置别名 rp=Remove-ItemProperty，别名优先级高于函数）：工程内文件一律用相对路径（aapt2/老 d8 对含中文的绝对路径有 bug，
 # 所以必须 cd 进工程目录再用相对路径）；Windows 统一 \，Linux 统一 /，
 # 避免「混分隔符路径」在不同工具链上行为不一致
-function RP([string]$p) { if ($script:IsWin) { $p.Replace('/', '\') } else { $p } }
+function ToNativePath([string]$p) { if ($script:IsWin) { $p.Replace('/', '\') } else { $p } }
 
-$BT   = RP (Join-Path $SDK 'build-tools/34.0.0')
-$BT35 = RP (Join-Path $SDK 'build-tools/35.0.0')
-$PLAT = RP (Join-Path $SDK 'platforms/android-34/android.jar')
-$Aapt2     = RP (Join-Path $BT  ("aapt2$Exe"))
+$BT   = ToNativePath (Join-Path $SDK 'build-tools/34.0.0')
+$BT35 = ToNativePath (Join-Path $SDK 'build-tools/35.0.0')
+$PLAT = ToNativePath (Join-Path $SDK 'platforms/android-34/android.jar')
+$Aapt2     = ToNativePath (Join-Path $BT  ("aapt2$Exe"))
 $D8        = if ($IsWin) { Join-Path $BT35 'd8.bat' } else { Join-Path $BT35 'd8' }
-$ZipAlign  = RP (Join-Path $BT35 ("zipalign$Exe"))
+$ZipAlign  = ToNativePath (Join-Path $BT35 ("zipalign$Exe"))
 $ApkSigner = if ($IsWin) { Join-Path $BT35 'apksigner.bat' } else { Join-Path $BT35 'apksigner' }
 $Javac     = if ($IsWin) { Join-Path $JDK 'bin/javac.exe' } else { Join-Path $JDK 'bin/javac' }
 $Keytool   = if ($IsWin) { Join-Path $JDK 'bin/keytool.exe' } else { Join-Path $JDK 'bin/keytool' }
