@@ -19,7 +19,7 @@ Write-Output "[3/8] aapt2 link"
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
 Write-Output "[4/8] javac"
-& "$JDK\bin\javac.exe" -source 8 -target 8 -encoding UTF-8 -nowarn -bootclasspath $PLAT -d .\build\classes .\src\com\wxts\downloader\MainActivity.java .\build\gen\com\wxts\downloader\R.java
+& "$JDK\bin\javac.exe" -source 8 -target 8 -encoding UTF-8 -nowarn -bootclasspath $PLAT -d .\build\classes .\src\com\wxts\downloader\MainActivity.java .\src\com\wxts\downloader\DownloadKeepAliveService.java .\build\gen\com\wxts\downloader\R.java
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 $classes = Get-ChildItem '.\build\classes' -Recurse -Filter *.class | ForEach-Object { (Resolve-Path -Relative $_.FullName) }
 Write-Output ("    classes: " + $classes.Count)

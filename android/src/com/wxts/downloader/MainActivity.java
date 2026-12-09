@@ -67,7 +67,7 @@ import javax.net.ssl.X509TrustManager;
 
 /* JADX INFO: loaded from: classes.dex */
 public class MainActivity extends Activity {
-    public static final String AppVersion = "2.9";
+    public static final String AppVersion = "2.10";
     private static final int REQ_PICK_DIR = 1001;
     private static final int DEFAULT_THREADS = 16;
     /** 可选连接数：普通 / 极限 / 过载 */
@@ -87,6 +87,7 @@ public class MainActivity extends Activity {
     private SpeedChartView chart;       // 网络速度 + 磁盘剩余 的实时折线
     private long lastSampleBytes;
     private long lastSampleAt;
+    private long lastNotifyAt;
     private ScrollView logScroll;
     private TextView logText;
     private SharedPreferences prefs;
@@ -393,6 +394,12 @@ public class MainActivity extends Activity {
         setContentView(root);
         // Android 6~9：老版本靠 WRITE_EXTERNAL_STORAGE 写公共下载目录，targetSdk 抬上去之后
         // 这个权限必须运行时申请，否则保存会失败（Android 10+ 走 MediaStore，不需要它）
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 9002);
+            } catch (Throwable t) {
+            }
+        }
         if (Build.VERSION.SDK_INT >= 23 && Build.VERSION.SDK_INT <= 28) {
             try {
                 if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != 0) {
@@ -896,6 +903,8 @@ private static final String DISCLAIMER =
         this.logText.setText("");
         this.bar.setProgress(0);
         setStatus("探测文件大小…");
+        // 前台服务：切到后台 / 息屏后进程不会被回收，下载能继续跑
+        DownloadKeepAliveService.start(this, "正在探测文件…切到后台也会继续");
         log("链接：" + str);
         try {
             URL url = new URL(str);
@@ -1069,6 +1078,14 @@ private static final String DISCLAIMER =
                             }
                         }
                     });
+                    // 通知栏每 2 秒更新一次进度（切到后台也能看到）
+                    long notifyNow = System.currentTimeMillis();
+                    if (notifyNow - MainActivity.this.lastNotifyAt > 2000L) {
+                        MainActivity.this.lastNotifyAt = notifyNow;
+                        DownloadKeepAliveService.update(MainActivity.this,
+                                "正在下载 " + (((double) i3) / 10.0d) + "%  ·  " +
+                                MainActivity.human(j3) + " / " + MainActivity.human(jProbeSize));
+                    }
                     try {
                         Thread.sleep(400L);
                     } catch (InterruptedException e) {
@@ -1087,6 +1104,7 @@ private static final String DISCLAIMER =
         if (canceling) {
             log("[!] 已取消（文件不完整）");
             setStatus("已停止（文件不完整）");
+            DownloadKeepAliveService.stop(this);
             throw new Exception("已取消");
         }
         if (!zArr3[0]) {
@@ -1100,6 +1118,7 @@ private static final String DISCLAIMER =
             log("已完成：" + strPublishToDownloads);
             log("总耗时 " + jMax + " 秒，平均 " + human(jProbeSize / Math.max(1L, jMax)) + "/s");
             setStatus("✅ 完成：" + str2);
+            DownloadKeepAliveService.stop(this);
             return;
         }
         throw new Exception("有分段下载失败：" + strArr[0]);
