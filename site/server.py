@@ -38,6 +38,8 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 import warnings
 import xml.etree.ElementTree as ET
 
+import security
+
 # AES 加密的 zip（WinZip AES / 7-Zip 的 AES-256）标准库读不了，
 # 装了 pyzipper 就能读；没装也不影响普通 zip 和 ZipCrypto 加密的包。
 try:
@@ -1743,11 +1745,73 @@ class Handler(BaseHTTPRequestHandler):
             path = urlsplit(self.path).path
         except Exception:
             path = ""
+        # 访问日志（IP / UA / 时间 / 路径 / 状态 / 是否被拦）写进 security.db
+        # 静态资源（css/js/图标）不记，否则一条页面打开就刷十几条，把真正的访问淹了
+        if not path.startswith("/static/") and path != "/api/upload/status":
+            try:
+                security.log_access(
+                    getattr(self, "_sec_ip", self.client_address[0]),
+                    self.headers.get("User-Agent", ""),
+                    getattr(self, "command", ""),
+                    path,
+                    getattr(self, "_sec_status", 0),
+                    getattr(self, "_sec_chain", ""),
+                    getattr(self, "_sec_blocked", ""),
+                )
+            except Exception:
+                pass
         if path.startswith("/static/"):
             return
         if path == "/api/upload/status":
             return
-        print("[%s] %s %s" % (time.strftime("%H:%M:%S"), self.client_address[0], fmt % args))
+        print("[%s] %s %s" % (time.strftime("%H:%M:%S"), getattr(self, "_sec_ip", self.client_address[0]), fmt % args))
+
+    def send_response(self, code, message=None):
+        self._sec_status = int(code)
+        super().send_response(code, message)
+
+    # ---------------------------- 安全与访问控制 ----------------------------
+    # 管理端（/admin、/api/admin/*）和静态资源永远不受维护模式/IP 黑名单影响，
+    # 否则一开维护就可能把自己关在门外
+    def _is_admin_path(self, path):
+        return path in ("/admin", "/admin.html") or path.startswith("/api/admin/")
+
+    def _send_security_page(self, code, html_text):
+        body = html_text.encode("utf-8")
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def security_guard(self, path):
+        """拦截判断：返回 True 表示已经响应过了，调用方直接 return"""
+        try:
+            ip, chain = security.real_ip(self.client_address[0], self.headers)
+        except Exception:
+            ip, chain = self.client_address[0], ""
+        self._sec_ip = ip
+        self._sec_chain = chain
+        if self._is_admin_path(path) or path.startswith("/static/") or path == "/favicon.ico":
+            return False
+        on, msg, wl = security.maintenance_state()
+        if on and not security.is_whitelisted(ip, wl):
+            self._sec_blocked = "maintenance"
+            self._send_security_page(503, security.maintenance_html(msg))
+            return True
+        hit = security.blacklist_check(ip)
+        if hit:
+            reason = (hit.get("reason") or "").strip()
+            self._sec_blocked = "blacklist"
+            self._send_security_page(403, security.denied_html(
+                ("原因：" + reason) if reason else "你的 IP 已被管理员封禁。"))
+            return True
+        return False
 
     def send_file(self, path, download_name=None):
         try:
@@ -1930,6 +1994,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         path = unquote(parsed.path)
 
+        if self.security_guard(path):
+            return
         if reject_if_blacklisted(self, path):
             return
         touch_active(self)
@@ -2079,6 +2145,43 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
         if path == "/api/admin/state":
             _k, win, left = refresh_key()
             json_response(self, {"ok": True, "window": win, "expires_in": left})
+            return
+        if path == "/api/admin/security":
+            auth = self.headers.get("Authorization", "")
+            token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+            if not check_admin_token(token):
+                json_response(self, {"ok": False, "error": "未登录或登录已过期"}, 401)
+                return
+            ip, chain = security.real_ip(self.client_address[0], self.headers)
+            on, msg, wl = security.maintenance_state()
+            json_response(self, {
+                "ok": True,
+                "current_ip": ip,
+                "ip_chain": chain,
+                "maintenance": {"on": on, "message": msg, "whitelist": wl},
+                "blacklist": security.blacklist_all(include_expired=True),
+                "stats": security.log_stats(),
+            })
+            return
+        if path == "/api/admin/security/logs":
+            auth = self.headers.get("Authorization", "")
+            token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+            if not check_admin_token(token):
+                json_response(self, {"ok": False, "error": "未登录或登录已过期"}, 401)
+                return
+            qsl = parse_qs(parsed.query)
+            try:
+                limit = int((qsl.get("limit") or ["100"])[0])
+            except ValueError:
+                limit = 100
+            rows = security.query_logs(
+                limit=limit,
+                ip=(qsl.get("ip") or [""])[0].strip(),
+                status=(qsl.get("status") or [""])[0].strip(),
+                blocked_only=(qsl.get("blocked") or [""])[0] == "1",
+            )
+            json_response(self, {"ok": True, "items": rows, "count": len(rows),
+                                 "stats": security.log_stats()})
             return
         if path == "/api/admin/key":
             auth = self.headers.get("Authorization", "")
@@ -2587,6 +2690,8 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
     def do_POST(self):
         parsed = urlsplit(self.path)
         path = parsed.path
+        if self.security_guard(path):
+            return
         if path == "/access-login":
             self.handle_login_form()
             return
@@ -2609,6 +2714,12 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
             self.handle_admin_login()
         elif path == "/api/admin/blacklist/remove":
             self.handle_blacklist_remove()
+        elif path == "/api/admin/security/maintenance":
+            self.handle_admin_maintenance()
+        elif path == "/api/admin/security/blacklist":
+            self.handle_admin_blacklist_add()
+        elif path == "/api/admin/security/blacklist/remove":
+            self.handle_admin_blacklist_remove()
         elif path == "/api/admin/access-key":
             self.handle_set_access_key()
         else:
@@ -2727,6 +2838,79 @@ document.getElementById('ua').textContent = 'UA: ' + navigator.userAgent;
         print("  [安全] 管理员解封 %s（移除 %d 条）" % (target, len(removed)))
         json_response(self, {"ok": True, "removed": removed, "count": len(removed)})
 
+    # ---------------------------- 安全与访问控制（管理端） ----------------------------
+    def _admin_authed(self):
+        auth = self.headers.get("Authorization", "") or ""
+        token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        return bool(token) and check_admin_token(token)
+
+    def handle_admin_maintenance(self):
+        if not self._admin_authed():
+            json_response(self, {"ok": False, "error": "未登录或登录已过期"}, 401)
+            return
+        try:
+            data = self.read_json_body()
+        except (ValueError, json.JSONDecodeError):
+            json_response(self, {"ok": False, "error": "请求格式不正确"}, 400)
+            return
+        on = bool(data.get("on"))
+        message = data.get("message")
+        try:
+            if isinstance(data.get("whitelist"), list):
+                security.set_whitelist(data["whitelist"])
+            security.set_maintenance(on, message)
+        except ValueError as exc:
+            json_response(self, {"ok": False, "error": str(exc)}, 400)
+            return
+        on2, msg2, wl2 = security.maintenance_state()
+        print("  安全：维护模式 %s%s" % ("开启" if on2 else "关闭",
+                                        ("（白名单 %s）" % ", ".join(wl2)) if wl2 else ""))
+        json_response(self, {"ok": True, "maintenance": {"on": on2, "message": msg2, "whitelist": wl2}})
+
+    def handle_admin_blacklist_add(self):
+        if not self._admin_authed():
+            json_response(self, {"ok": False, "error": "未登录或登录已过期"}, 401)
+            return
+        try:
+            data = self.read_json_body()
+        except (ValueError, json.JSONDecodeError):
+            json_response(self, {"ok": False, "error": "请求格式不正确"}, 400)
+            return
+        ip = str(data.get("ip", "")).strip()
+        reason = str(data.get("reason", "") or "").strip()
+        try:
+            hours = float(data.get("hours") or 0)
+        except (TypeError, ValueError):
+            hours = 0
+        if not ip:
+            json_response(self, {"ok": False, "error": "要填 IP 或网段"}, 400)
+            return
+        try:
+            item = security.blacklist_add(ip, reason, hours)
+        except ValueError as exc:
+            json_response(self, {"ok": False, "error": str(exc)}, 400)
+            return
+        print("  安全：拉黑 %s（%s）" % (item["ip"], reason or "无原因"))
+        json_response(self, {"ok": True, "item": item,
+                             "blacklist": security.blacklist_all(include_expired=True)})
+
+    def handle_admin_blacklist_remove(self):
+        if not self._admin_authed():
+            json_response(self, {"ok": False, "error": "未登录或登录已过期"}, 401)
+            return
+        try:
+            data = self.read_json_body()
+        except (ValueError, json.JSONDecodeError):
+            json_response(self, {"ok": False, "error": "请求格式不正确"}, 400)
+            return
+        ip = str(data.get("ip", "")).strip()
+        if not ip:
+            json_response(self, {"ok": False, "error": "要填 IP 或网段"}, 400)
+            return
+        removed = security.blacklist_remove(ip)
+        print("  安全：解除封禁 %s（%s）" % (ip, "成功" if removed else "本来就不在名单里"))
+        json_response(self, {"ok": True, "removed": removed,
+                             "blacklist": security.blacklist_all(include_expired=True)})
     def handle_set_access_key(self):
         """管理端修改访问密钥（6 位数字）。改完旧密钥立即失效。"""
         auth = self.headers.get("Authorization", "")
@@ -3291,7 +3475,18 @@ def main():
         print("端口 %d - %d 都被占用，无法启动。" % (args.port, args.port + 29))
         sys.exit(1)
 
+    security.init_db(DATA_DIR)
     threading.Thread(target=key_rotator, daemon=True).start()
+
+    def _security_pruner():
+        while True:
+            try:
+                security.prune_logs(max_rows=20000, days=30)
+            except Exception:
+                pass
+            time.sleep(6 * 3600)
+
+    threading.Thread(target=_security_pruner, daemon=True).start()
     load_access_tokens()   # 恢复重启前的登录状态，别让所有人重新输密钥
     key, win, left = refresh_key()
     akey, awin, aleft = refresh_access_key()
