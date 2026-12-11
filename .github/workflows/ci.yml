@@ -138,6 +138,26 @@ jobs:
           rem 最后一条 exe 的退出码是预期的 2（防回滚被拒）—— 脚本本身要显式置 0
           exit /b 0
 
+      - name: 失败报告自检（FR-FAIL-01/02：分类 + 生成 + 段落断言）
+        shell: cmd
+        run: |
+          WxtsDownloader-win.exe --selftest-failure-report
+          if %ERRORLEVEL% NEQ 0 exit /b 1
+          echo FAILURE REPORT SELFTEST OK
+
+      - name: GitHub 热补丁渠道端到端（FR-HOT-01：Release 解析 + 资产 + 下载 URL 校验）
+        # 拿 2.0 当「当前版本」，强制走「发现新版本」路径并 HEAD 校验资产真实可达。
+        # runner 对 api.github.com 有小时级限额：撞限返回 3 = 软跳过（不算失败）
+        shell: cmd
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          WxtsDownloader-win.exe --check-github-update 2.0
+          if %ERRORLEVEL% EQU 3 (echo RATE LIMITED, SOFT SKIP & exit /b 0)
+          if %ERRORLEVEL% NEQ 0 exit /b 1
+          echo GITHUB HOTPATCH E2E OK
+          exit /b 0
+
       - uses: actions/upload-artifact@v4
         with:
           name: WxtsDownloader-windows-exe
