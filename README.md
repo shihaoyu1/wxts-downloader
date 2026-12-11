@@ -28,7 +28,7 @@
 - **下载事件 hook**：`settings.ini` 里写 `on_download_complete=…`（占位符 `{file}` `{url}` `{task}` `{dir}`），完成/失败/开始/停止都会执行本地命令
 - **结构化自检**：`下载器.exe --probe <链接>` 输出 JSON（大小/Range 支持/建议线程/文件名来源/ETag），退出码 0/2，可脚本化
 - **ETag 侧车**：下载完成后写 `<文件>.wxts.etag`；同一文件再遇到 `304 Not Modified` 直接跳过重复下载
-- **签名更新链**：`/api/tool-version` 返回 RSA-SHA256 签名清单（版本+大小+sha256+防回滚版本号）；客户端内嵌公钥**先验签、再落盘、再原子替换**，旧版本留 `.previous` 槽位可回退
+- **签名更新链**：`/api/tool-version` 返回 RSA-SHA256 签名清单（版本+大小+sha256+防回滚版本号）；客户端内嵌**公钥信任链**（当前键 + 历史键）**先验签、再落盘、再原子替换**，旧版本留 `.previous` 槽位可回退；签名载荷带 `key_id`（公钥指纹），验签失败时日志直接对出「服务端用的钥匙 vs 客户端信任的钥匙」差在哪
 
 2.12 版起，围绕「翻车也能自救」补了四件事：
 
@@ -133,7 +133,9 @@ copy windows\app.config 多线程下载器.exe.config
 ```
 
 > `banner.jpg` 那行别漏：窗口顶部的横幅是编译时嵌进去的资源（`WxtsBanner`），漏掉编译出来的 exe 顶部就是空白。
-> `app.manifest`（PerMonitorV2 高 DPI）与 `app.config`（.NET Framework 4.7+ 的 WinForms DPI 开关）配套使用；`UpdatePubkey.cs` 是更新验签公钥（由 `tools/make_update_key.py` 生成）。
+> `app.manifest`（PerMonitorV2 高 DPI）与 `app.config`（.NET Framework 4.7+ 的 WinForms DPI 开关）配套使用；`UpdatePubkey.cs` 是更新验签公钥**信任链**（由 `tools/make_update_key.py` 生成，#0 为当前键、其余为历史键）。
+>
+> **轮换签名密钥（务必按序）**：①`python tools/make_update_key.py`（新私钥写入 `site/update_key.json`，新公钥进链头，历史键自动继承）→ ②把新 `update_key.json` 拷到服务端目录并重启 → ③跑 `python tools/make_update_key.py --verify site/update_key.json windows/UpdatePubkey.cs`（配对自检，不配对会非零退出）→ ④提交 `.cs`、发新客户端。旧私钥的签名由链内历史公钥继续验过，老客户端不再集体「签名验证失败」。
 
 **Android**（需要 Android SDK build-tools 与 JDK）：
 
@@ -158,6 +160,7 @@ python site/server.py --port 8000
 - 多源要求各镜像**文件大小完全一致**，否则自动忽略
 - 安卓端更新走「下载完整 APK → 系统安装器」，不做运行时二进制热补丁（APK 完整性由系统校验）
 - 服务端未配置 `update_key.json` 私钥时，站点通道会提示「清单未签名」并拒绝该通道的自动更新（安全默认，不降级）；**GitHub 热补丁渠道不受影响**，仍可从本仓库 Release 更新 Windows 版
+- 历史上（v2.17 及更早）客户端只内嵌**单一**公钥：服务端换钥匙的瞬间，老客户端站点通道全部「清单签名验证失败」只能靠 GitHub 渠道自愈（2026-12 就这么翻过一次车）；v2.18 起改为**多键信任链**，服务端正常轮换不再砸断老客户端
 
 ---
 
