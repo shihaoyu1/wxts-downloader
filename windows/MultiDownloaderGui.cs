@@ -207,7 +207,7 @@ public class MainForm : Form
     private readonly List<HttpWebRequest> activeRequests = new List<HttpWebRequest>();
     private Image banner;
     private const int BannerH = 138;
-    public const string AppVersion = "2.16";
+    public const string AppVersion = "2.17";
     private TextBox saveDirBox;
     private GlassButton browseBtn;
     private GlassButton updateBtn;
@@ -1338,7 +1338,7 @@ public class MainForm : Form
                         throw new Exception("清单已过期（防冻结）");
                     string ver = JsonFind(payloadJson, "windows", "version");
                     string url2 = JsonFind(payloadJson, "windows", "url");
-                    string sizeS = JsonFind(payloadJson, "windows", "size");
+                    string sizeS = JsonFindNum(payloadJson, "windows", "size");
                     string sha = JsonFind(payloadJson, "windows", "sha256");
                     if (ver.Length == 0 || url2.Length == 0) throw new Exception("清单里没有 Windows 版本信息");
                     if (url2.StartsWith("/")) url2 = origin + url2;
@@ -1675,7 +1675,8 @@ public class MainForm : Form
             return;
         }
         long wantSize = -1;
-        long.TryParse(sizeS, out wantSize);
+        // 0 / 空 = 服务器没给大小：不能当成「必须等于 0」，否则正常包也会被拒
+        if (!long.TryParse(sizeS, out wantSize) || wantSize <= 0) wantSize = -1;
         try
         {
             string cur = Application.ExecutablePath;
@@ -1700,7 +1701,7 @@ public class MainForm : Form
             catch { }
             // FR-SEC-02：禁止 WebClient 直接覆盖正在运行的自身 exe —— 先下到 .new，验完再换
             DownloadUpdateFile(url, tmp);
-            if (wantSize >= 0)
+            if (wantSize > 0)
             {
                 long fsz = new FileInfo(tmp).Length;
                 if (fsz != wantSize)
@@ -1798,18 +1799,35 @@ public class MainForm : Form
 
     private static void DownloadUpdateFile(string url, string dst)
     {
-        HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
-        req.UserAgent = "WxtsUpdater/2";
-        req.Timeout = 60000;
-        req.ReadWriteTimeout = 60000;
-        using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-        using (Stream s = resp.GetResponseStream())
-        using (FileStream fs = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.None))
+        Exception last = null;
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            byte[] buf = new byte[1 << 16];
-            int n;
-            while ((n = s.Read(buf, 0, buf.Length)) > 0) fs.Write(buf, 0, n);
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.UserAgent = "WxtsUpdater/2";
+                req.Timeout = 30000;              // 建连 / 首字节
+                req.ReadWriteTimeout = 30000;     // 单次读超时（卡死才断，慢但连续的下载不会被误杀）
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream s = resp.GetResponseStream())
+                using (FileStream fs = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    byte[] buf = new byte[1 << 16];
+                    int n;
+                    while ((n = s.Read(buf, 0, buf.Length)) > 0) fs.Write(buf, 0, n);
+                }
+                return;
+            }
+            catch (Exception ex)
+            {
+                last = ex;
+                try { if (File.Exists(dst)) File.Delete(dst); } catch { }
+                if (attempt >= 2) break;
+                Thread.Sleep(800 + attempt * 1200);   // 网络抖一下 / 被墙一下，重试两次
+            }
         }
+        throw new Exception("下载更新包失败：" + (last != null ? last.Message : "未知错误") +
+                            "（已重试 3 次；急用就用浏览器从站点直接下载覆盖）");
     }
 
     private static string Sha256File(string path)
@@ -1834,6 +1852,16 @@ public class MainForm : Form
         Match m = Regex.Match(json, "\"" + Regex.Escape(section) + "\"\\s*:\\s*\\{([^}]*)\\}");
         if (!m.Success) return "";
         Match f = Regex.Match(m.Groups[1].Value, "\"" + Regex.Escape(field) + "\"\\s*:\\s*\"([^\"]*)\"");
+        return f.Success ? f.Groups[1].Value : "";
+    }
+
+    /// C-22：清单里的 size 是 JSON 数字（"size":347648 没引号），老 JsonFind 只认带引号的字符串，
+    /// 于是 size 读成空 → 解析成 0 → 校验时「应 0 得 347648」把正常更新包拒了。
+    private static string JsonFindNum(string json, string section, string field)
+    {
+        Match m = Regex.Match(json, "\"" + Regex.Escape(section) + "\"\\s*:\\s*\\{([^}]*)\\}");
+        if (!m.Success) return "";
+        Match f = Regex.Match(m.Groups[1].Value, "\"" + Regex.Escape(field) + "\"\\s*:\\s*(\\d+)");
         return f.Success ? f.Groups[1].Value : "";
     }
 
