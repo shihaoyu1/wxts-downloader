@@ -1901,7 +1901,7 @@ public class MainForm : Form
                 bg.CompositingQuality = CompositingQuality.HighQuality;
                 using (ImageAttributes ia = new ImageAttributes())
                 {
-                    ia.WrapMode = WrapMode.TileFlipXY;
+                    ia.SetWrapMode(WrapMode.TileFlipXY);
                     bg.DrawImage(banner, new Rectangle(0, 0, dw, dh),
                         0, 0, banner.Width, banner.Height, GraphicsUnit.Pixel, ia);
                 }
