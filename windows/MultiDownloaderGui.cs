@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Net;
 using System.Security.Cryptography;
@@ -43,6 +44,33 @@ internal static class Program
                 Environment.ExitCode = MainForm.RunManifestCheck(args[i + 1], floor);
                 return;
             }
+        // 失败报告自检（CI / 手工）：--selftest-failure-report —— 合成一个失败任务，
+        // 走一遍「失败原因分类 + 报告生成 + 关键段落断言」。退出码 0=通过 / 2=失败。
+        for (int i = 0; i < args.Length; i++)
+            if (args[i] == "--selftest-failure-report")
+            {
+                Environment.ExitCode = MainForm.RunFailureReportSelfTest();
+                return;
+            }
+        // GitHub 热补丁渠道端到端（CI / 手工）：--check-github-update [假装的当前版本]
+        // 查本仓库最新 Release → 找 Windows exe 资产 → 校验下载 URL 真实可达。
+        // 退出码 0=拿到确定答案（有/无更新）/ 2=渠道故障 / 3=GitHub API 限流（软跳过）。
+        for (int i = 0; i < args.Length; i++)
+            if (args[i] == "--check-github-update")
+            {
+                string pretend = null;
+                if (i + 1 < args.Length && args[i + 1].IndexOf("--") < 0) pretend = args[i + 1];
+                Environment.ExitCode = MainForm.RunGitHubUpdateCheck(pretend);
+                return;
+            }
+        // ── 渲染基线自愈（FR-RD-01）：必须发生在 WinForms 任何初始化之前 ──
+        // 1) 裸 exe 分发（旁边没有同名 .config）会丢 .NET 4.7+ 的 PerMonitorV2 开关，
+        //    高 DPI / 多屏 DPI 下窗口被 DWM 位图拉伸 → 文字发糊。这里在 WinForms
+        //    读配置之前把缺失的开关补写进 <exe>.config。
+        TryEnsureDpiConfig();
+        // 2) 编译时若没嵌 manifest（本地手工构建常见），进程级钉一次 PMV2 兜底；
+        //    manifest 已声明时该调用幂等失败，无副作用。
+        TryPinPerMonitorV2();
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         string preset = null;
@@ -55,6 +83,56 @@ internal static class Program
             if (args[i] == "--offscreen") offscreen = true;
         }
         Application.Run(new MainForm(preset, autoStart, offscreen));
+    }
+
+    /// 裸 exe 分发时把 .NET 4.7+ 的 WinForms PerMonitorV2 开关补进 <exe>.config（FR-RD-01）。
+    /// WinForms 在首个控件初始化时才读该配置段；Main 里趁早补写，别无副作用。
+    private static void TryEnsureDpiConfig()
+    {
+        try
+        {
+            string exe = System.Reflection.Assembly.GetExecutingAssembly().Location;
+            if (string.IsNullOrEmpty(exe)) return;
+            if (exe.IndexOf(".exe", StringComparison.OrdinalIgnoreCase) < 0) return;
+            string cfg = exe + ".config";
+            const string entry =
+                "<System.Windows.Forms.ApplicationConfigurationSection>" +
+                "<add key=\"DpiAwareness\" value=\"PerMonitorV2\" />" +
+                "</System.Windows.Forms.ApplicationConfigurationSection>";
+            if (!File.Exists(cfg))
+            {
+                string canonical =
+                    "<?xml version=\"1.0\" encoding=\"utf-8\"?><configuration>" +
+                    "<startup><supportedRuntime version=\"v4.0\" sku=\".NETFramework,Version=v4.0\" /></startup>" +
+                    entry + "</configuration>";
+                File.WriteAllText(cfg, canonical, new UTF8Encoding(false));
+            }
+            else
+            {
+                string cur = File.ReadAllText(cfg);
+                if (cur.IndexOf("DpiAwareness", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    int close = cur.LastIndexOf("</configuration>", StringComparison.OrdinalIgnoreCase);
+                    if (close >= 0) File.WriteAllText(cfg, cur.Insert(close, entry), new UTF8Encoding(false));
+                }
+            }
+        }
+        catch { }   // exe 目录不可写等：不挡启动
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+    /// 编译时没嵌 manifest 的 exe（本地手工构建常见）在这里兜底钉一次 PMV2；
+    /// manifest 已声明 PMV2 时该调用幂等失败，什么都不改变（FR-RD-01）。
+    private static void TryPinPerMonitorV2()
+    {
+        try
+        {
+            if (Environment.OSVersion.Version.Major < 10) return;
+            SetProcessDpiAwarenessContext(new IntPtr(-4));   // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        }
+        catch { }
     }
 }
 
@@ -129,7 +207,7 @@ public class MainForm : Form
     private readonly List<HttpWebRequest> activeRequests = new List<HttpWebRequest>();
     private Image banner;
     private const int BannerH = 138;
-    public const string AppVersion = "2.11";
+    public const string AppVersion = "2.12";
     private TextBox saveDirBox;
     private GlassButton browseBtn;
     private GlassButton updateBtn;
@@ -143,6 +221,22 @@ public class MainForm : Form
     private readonly object sync = new object();
     private int threadCount;
     private Thread reporter;
+
+    // ── FR-FAIL-01/02：失败原因记录 + 一键导出 ──
+    private FailureReport failureRec;            // 本次会话最近一次失败的结构化记录
+    private readonly object failLock = new object();
+    private GlassButton failBtn;                 // 「失败报告」一键导出按钮
+    private long retryTotal;                     // 块级重试累计（进失败报告）
+    private int lastHttpStatus;                  // 最近一次 HTTP 错误状态码（0=无）
+    private long failedChunksCount;              // 兜底串行重试后仍失败的分块数
+    private readonly List<string> logTail = new List<string>();        // 最近日志（进失败报告）
+    private readonly Queue<string> pendingLogs = new Queue<string>();  // 批量写日志的缓冲
+    private readonly object logLock = new object();
+    private System.Windows.Forms.Timer logFlushTimer;
+    // ── FR-RD-03：渲染质量缓存 ──
+    private Image bannerScaled;                  // 横幅按设备像素预渲染的缓存
+    private int bannerScaledW = -1;
+    private float bannerScaledDpi = -1f;
 
     public MainForm(string preset) : this(preset, false, false) { }
 
@@ -158,6 +252,10 @@ public class MainForm : Form
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         DoubleBuffered = true;
+        // FR-RD-02：UserPaint + AllPaintingInWmPaint + 双缓冲全家桶，配合 WS_EX_COMPOSITED，
+        // 消除自绘背景/横幅重绘时的闪烁与撕裂（不改动任何布局尺寸）。
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         AutoScaleMode = AutoScaleMode.Dpi;   // FR-TX-01：PerMonitorV2 声明在 app.manifest，容器按 DPI 缩放
         Font = new Font("Microsoft YaHei UI", 9f);
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
@@ -233,6 +331,12 @@ public class MainForm : Form
         probeTimer.Tick += delegate { probeTimer.Stop(); StartProbe(); };
         urlBox.TextChanged += delegate { probeTimer.Stop(); probeTimer.Start(); };
 
+        // FR-RD-02：日志批量落盘 —— 高频 Log() 只进队列，每 120ms 用 WM_SETREDRAW 一次性
+        // 追加，RichTextBox 不再逐行重绘（高线程数下载时日志刷屏导致的闪烁/撕裂源头）。
+        logFlushTimer = new System.Windows.Forms.Timer();
+        logFlushTimer.Interval = 120;
+        logFlushTimer.Tick += delegate { FlushPendingLogs(); };
+
         Label tl = new Label();
         tl.Text = "连接数";
         tl.ForeColor = TextDim;
@@ -290,7 +394,7 @@ public class MainForm : Form
 
         saveDirBox = new TextBox();
         saveDirBox.Height = 24;
-        saveDirBox.Width = ClientSize.Width - pad * 2 - 56 - 74 - 92;
+        saveDirBox.Width = ClientSize.Width - pad * 2 - 56 - 74 - 92 - 92;   // FR-FAIL-02：右侧给「失败报告」按钮留位
         saveDirBox.Location = new Point(pad + 56, y);
         saveDirBox.BackColor = Card;
         saveDirBox.ForeColor = TextMain;
@@ -328,6 +432,16 @@ public class MainForm : Form
         StyleGhost(updateBtn);
         updateBtn.Click += delegate { CheckUpdate(false); };
         Controls.Add(updateBtn);
+
+        // ── FR-FAIL-02：一键导出失败报告 ──
+        failBtn = new GlassButton();
+        failBtn.Text = "失败报告";
+        failBtn.Width = 86;
+        failBtn.Height = 26;
+        failBtn.Location = new Point(bx + 74 + 92, y - 1);
+        StyleGhost(failBtn);
+        failBtn.Click += delegate { OnExportFailureClicked(); };
+        Controls.Add(failBtn);
         y += 42;
 
         progress = new ProgressPanel();
@@ -389,7 +503,8 @@ public class MainForm : Form
             "  1. 打开网站，在任意文件右侧点「多线程」，链接会自动复制（30 分钟有效）\r\n" +
             "  2. 把链接粘到上面的输入框\r\n" +
             "  3. 连接数默认 16，够用；网速特别差可以调到 32\r\n" +
-            "  4. 点「开始下载」，文件会存到 用户目录\\Downloads\r\n\r\n" +
+            "  4. 点「开始下载」，文件会存到 用户目录\\Downloads\r\n" +
+            "  5. 下载失败会自动生成失败报告，「失败报告」按钮可一键导出\r\n\r\n" +
             "提示：隧道用的是自签证书，右上角 SSL 保持「自动修复」就行；真报「未能创建 SSL/TLS 安全通道」\r\n" +
             "      也会自动切一次兼容模式重试，还是失败就换「老系统兼容」再试。\r\n";
         Controls.Add(logBox);
@@ -409,6 +524,7 @@ public class MainForm : Form
 
         FormClosing += delegate(object s, FormClosingEventArgs e)
         {
+            FlushPendingLogs();   // 退出前把缓冲里的日志写完
             if (running)
             {
                 if (MessageBox.Show("正在下载，确定退出吗？", "确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
@@ -428,6 +544,10 @@ public class MainForm : Form
                     activeRequests.Clear();
                 }
             }
+        };
+        FormClosed += delegate
+        {
+            if (bannerScaled != null) { try { bannerScaled.Dispose(); } catch { } bannerScaled = null; }
         };
     }
 
@@ -574,9 +694,259 @@ public class MainForm : Form
         catch (Exception ex) { Log("[!] hook " + key + " 执行失败：" + ex.Message); }
     }
     // ══════════════════════════════════════════════════════════════════
+    // 失败原因记录 + 一键导出（FR-FAIL-01/02）
+    // ══════════════════════════════════════════════════════════════════
+    /// 失败发生时把现场整理成结构化报告：自动落盘一份，「失败报告」按钮一键导出。
+    private void RecordFailure(string stage, Exception ex)
+    {
+        try
+        {
+            FailureReport fr = new FailureReport();
+            string type, descr;
+            List<string> advice;
+            ClassifyFailure(ex, out type, out descr, out advice);
+            fr.AppVersion = AppVersion;
+            fr.TaskId = taskId;
+            fr.Stage = stage;
+            fr.ErrorType = type;
+            fr.ErrorDescr = descr;
+            fr.Advice = advice;
+            fr.Message = ex != null ? (ex.Message ?? "") : "";
+            fr.Url = taskUrl;
+            fr.FileName = taskName;
+            fr.SavePath = finalPath;
+            fr.TotalHuman = total > 0 ? Human(total) : "";
+            long got = Interlocked.Read(ref gotTotal);
+            fr.GotHuman = got > 0 ? Human(got) : "0 B";
+            fr.Phase = taskState;
+            fr.Etag = ctrlEtag;
+            fr.SslMode = SslLabel(sslMode);
+            fr.Threads = threadCount.ToString();
+            fr.ChunkHuman = chunkSize > 0 ? Human(chunkSize) : "";
+            ProbeInfo pr = lastProbe;
+            fr.ProbeLine = pr != null
+                ? ("size=" + (pr.Size > 0 ? Human(pr.Size) : "unknown") + " ranges=" + pr.Ranges +
+                   " bps=" + (long)pr.BytesPerSec + " etag=" + (pr.Etag ?? ""))
+                : "未探测";
+            StringBuilder ssb = new StringBuilder();
+            ssb.Append(sources.Length).Append(" 个源：");
+            for (int i = 0; i < sources.Length; i++)
+            {
+                ssb.Append(i + 1).Append("→").Append(Shorten(sources[i].Url, 48))
+                   .Append("（失败 ").Append(sources[i].Fails).Append("）");
+            }
+            fr.SourcesLine = ssb.ToString();
+            fr.FailedChunksNote = failedChunksCount > 0 ? ("重试后仍有 " + failedChunksCount + " 个分块失败") : "";
+            fr.Retries = Interlocked.Read(ref retryTotal).ToString();
+            fr.StartedAt = startedAt > DateTime.MinValue ? startedAt.ToString("o") : "";
+            fr.CapturedAt = DateTime.Now.ToString("o");
+            lock (logLock) { fr.LogTail = new List<string>(logTail); }
+            lock (failLock) { failureRec = fr; }
+            try
+            {
+                string target;
+                if (!string.IsNullOrEmpty(finalPath)) target = finalPath + ".failure-report.txt";
+                else
+                {
+                    string rd = Path.Combine(SettingsDir, "failure-reports");
+                    if (!Directory.Exists(rd)) Directory.CreateDirectory(rd);
+                    target = Path.Combine(rd, (taskId.Length > 0 ? taskId : "task") + ".txt");
+                }
+                File.WriteAllText(target, fr.BuildText(), new UTF8Encoding(true));
+                Log("[i] 失败报告已生成：" + target + "（主界面「失败报告」按钮可一键导出）");
+            }
+            catch (Exception wex) { Log("[!] 失败报告自动落盘失败：" + wex.Message); }
+        }
+        catch { }
+    }
+
+    /// FR-FAIL-01：错误分层 —— 不把原始异常甩给用户，而是归到能指导下一步的类型。
+    private void ClassifyFailure(Exception ex, out string type, out string descr, out List<string> advice)
+    {
+        advice = new List<string>();
+        type = "other";
+        descr = "未归类的失败";
+        string m = ex != null ? (ex.Message ?? "") : "";
+        int code = lastHttpStatus;
+        if (IsSslError(ex))
+        {
+            type = "ssl_tls";
+            descr = "SSL/TLS 握手或证书校验失败（隧道是自签证书，严格校验模式必然失败）";
+            advice.Add("把主界面右上角 SSL 模式切到「自动修复」或「老系统兼容」再试");
+            advice.Add("确认链接是 https:// 且端口没丢（隧道端口不是 443，最容易漏）");
+            advice.Add("检查系统时间是否偏差过大（证书有有效期，时间不对会校验失败）");
+            return;
+        }
+        if (m.IndexOf("资源已变更", StringComparison.Ordinal) >= 0 || m.IndexOf("ETag 已变更", StringComparison.Ordinal) >= 0)
+        {
+            type = "resource_changed";
+            descr = "服务器上的文件在中途变了（ETag/总长变化），旧字节不能与新字节拼接";
+            advice.Add("直接重新开始一次任务（旧进度会被自动作废，绝不硬拼）");
+            return;
+        }
+        if (m.IndexOf("校验和不符", StringComparison.Ordinal) >= 0)
+        {
+            type = "checksum_mismatch";
+            descr = "下载完成后强校验不通过：文件内容与旁挂 sha256 不一致";
+            advice.Add("删掉 .part 与同名文件后重新下载（镜像文件可能损坏，或换个源）");
+            return;
+        }
+        if (m.IndexOf("VerifyCompletion", StringComparison.Ordinal) >= 0)
+        {
+            type = "verify_failed";
+            descr = "完成性断言失败：块表覆盖 / 磁盘大小 / 实际字节 三者对不齐";
+            advice.Add("磁盘可能写满或被占用：清理空间后重新开始，会自动续传");
+            return;
+        }
+        if (m.IndexOf("磁盘空间不够", StringComparison.Ordinal) >= 0)
+        {
+            type = "disk_space";
+            descr = "目标盘剩余空间不足以放下整个文件";
+            advice.Add("清理磁盘空间，或把「保存到」换一个盘");
+            return;
+        }
+        if (m.IndexOf("拿不到文件大小", StringComparison.Ordinal) >= 0)
+        {
+            type = "no_size";
+            descr = "探测不到文件大小（链接可能不是直链，或响应没有大小信息）";
+            advice.Add("确认粘的是直链而不是网页地址；网页链接请先在站点里点「多线程」");
+            return;
+        }
+        if (code == 501 || m.IndexOf("(501)", StringComparison.Ordinal) >= 0)
+        {
+            type = "tunnel_need_https";
+            descr = "隧道启用了自动 HTTPS，用 http 访问会被拒绝（501）";
+            advice.Add("把链接开头的 http:// 改成 https://（端口不变）再试");
+            return;
+        }
+        if (code == 401 || code == 403 || m.IndexOf("(403)", StringComparison.Ordinal) >= 0 || m.IndexOf("(401)", StringComparison.Ordinal) >= 0)
+        {
+            type = "link_expired";
+            descr = "服务器拒绝访问（HTTP " + code + "）。下载链接是签名的，通常意味着过期";
+            advice.Add("回站点文件页重新点「多线程」复制链接（有效期 30 分钟）");
+            advice.Add("换了网络环境（出口 IP 变了）签名也会失效，同样要重新复制");
+            return;
+        }
+        if (code == 416)
+        {
+            type = "range_invalid";
+            descr = "源返回 416：请求的字节区间已不可用";
+            advice.Add("该源已临时拉黑；重新开始任务会自动重探测并换源");
+            return;
+        }
+        if (code >= 500)
+        {
+            type = "server_error";
+            descr = "服务器端错误（HTTP " + code + "）";
+            advice.Add("稍后重试；多镜像时通常只有一个源坏，重新开始会自动绕开");
+            return;
+        }
+        if (m.IndexOf("个分块失败", StringComparison.Ordinal) >= 0)
+        {
+            type = "chunks_failed";
+            descr = "多路下载后仍有分块重试不成功，文件不完整";
+            advice.Add("网络不稳：把连接数调低（如 16）再重新开始，.part 会自动续传");
+            return;
+        }
+        WebException wex = ex as WebException;
+        if (wex != null)
+        {
+            if (wex.Status == WebExceptionStatus.Timeout)
+            {
+                type = "timeout";
+                descr = "请求超时（连接建立慢或中途断流）";
+                advice.Add("降低连接数、稍后重试；隧道带宽小的时段尤其明显");
+                return;
+            }
+            if (wex.Status == WebExceptionStatus.ConnectFailure || wex.Status == WebExceptionStatus.NameResolutionFailure)
+            {
+                type = "network_unreachable";
+                descr = "连不上服务器（" + wex.Status + "）";
+                advice.Add("检查本机网络 / DNS / 代理；隧道节点偶尔维护，可稍后再试");
+                return;
+            }
+        }
+        advice.Add("用「失败报告」导出本报告反馈，定位会更准");
+    }
+
+    /// FR-FAIL-02：「失败报告」按钮 —— 一键导出文本报告。
+    private void OnExportFailureClicked()
+    {
+        FailureReport fr;
+        lock (failLock) fr = failureRec;
+        string text;
+        string defaultName;
+        if (fr != null)
+        {
+            text = fr.BuildText();
+            defaultName = fr.SuggestFileName();
+        }
+        else
+        {
+            string latest = FindLatestFailureReport();
+            if (latest == null)
+            {
+                MessageBox.Show(this,
+                    "本次会话还没有记录到下载失败。\n" +
+                    "（失败时会自动生成报告；历史报告在 %APPDATA%\\WxtsDownloader\\failure-reports）",
+                    "失败报告", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            try { text = File.ReadAllText(latest, Encoding.UTF8); }
+            catch (Exception rex)
+            {
+                MessageBox.Show(this, "读取历史失败报告失败：" + rex.Message, "失败报告", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            defaultName = Path.GetFileName(latest);
+        }
+        using (SaveFileDialog dlg = new SaveFileDialog())
+        {
+            dlg.Title = "导出失败报告";
+            dlg.Filter = "文本报告 (*.txt)|*.txt|所有文件 (*.*)|*.*";
+            dlg.FileName = defaultName;
+            if (dlg.ShowDialog(this) != DialogResult.OK) return;
+            try
+            {
+                File.WriteAllText(dlg.FileName, text, new UTF8Encoding(true));
+                Log("失败报告已导出：" + dlg.FileName);
+                SetStatus("失败报告已导出", Color.FromArgb(123, 224, 138));
+                try
+                {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                        "explorer.exe", "/select,\"" + dlg.FileName + "\""));
+                }
+                catch { }
+            }
+            catch (Exception wex)
+            {
+                MessageBox.Show(this, "导出失败：" + wex.Message, "失败报告", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+    }
+
+    /// 跨会话兜底：找 %APPDATA%\WxtsDownloader\failure-reports 里最新的报告
+    private static string FindLatestFailureReport()
+    {
+        try
+        {
+            string rd = Path.Combine(SettingsDir, "failure-reports");
+            if (!Directory.Exists(rd)) return null;
+            string best = null;
+            DateTime bestAt = DateTime.MinValue;
+            foreach (string f in Directory.GetFiles(rd, "*.txt"))
+            {
+                DateTime t = File.GetLastWriteTimeUtc(f);
+                if (t > bestAt) { bestAt = t; best = f; }
+            }
+            return best;
+        }
+        catch { return null; }
+    }
+    // ══════════════════════════════════════════════════════════════════
     // 极简 JSON 读/写（FR-DL-01 控制文件、探针输出都用 JSON，零第三方依赖）
     // ══════════════════════════════════════════════════════════════════
-    private static string JsonEsc(string s)
+    internal static string JsonEsc(string s)
     {
         if (s == null) return "";
         StringBuilder sb = new StringBuilder();
@@ -923,6 +1293,7 @@ public class MainForm : Form
         Thread t = new Thread(delegate ()
         {
             string lastErr = null;
+            bool serverCurrent = false;   // 站点通道是否明确说「已是最新」
             InstallCertPolicy();
             foreach (string origin in cands)
             {
@@ -931,13 +1302,22 @@ public class MainForm : Form
                     string json = HttpGetText(origin + "/api/tool-version");
                     // ── FR-SEC-02：先验签 → 再看版本 → 才谈下载。
                     // manifest = {payload(base64) + sig(base64)}；公钥编译进客户端（UpdatePubkey.cs）。
-                    string payloadB64 = JsonTopString(json, "payload");
-                    string sigB64 = JsonTopString(json, "sig");
+                    // C-17：服务端 v2 契约把签名清单放在 manifest 字段里，老服务器在顶层 ——
+                    // 先按嵌套读，读不到再回退顶层（两个形状都认，修掉「明明有签名却报未提供」）。
+                    Dictionary<string, object> rootObj = JsonParseObj(json);
+                    Dictionary<string, object> manifestObj = null;
+                    if (rootObj != null && rootObj.ContainsKey("manifest"))
+                        manifestObj = rootObj["manifest"] as Dictionary<string, object>;
+                    string payloadB64 = JsonStr(manifestObj != null && manifestObj.ContainsKey("payload") ? manifestObj["payload"] : null, "");
+                    string sigB64 = JsonStr(manifestObj != null && manifestObj.ContainsKey("sig") ? manifestObj["sig"] : null, "");
+                    if (payloadB64.Length == 0) payloadB64 = JsonTopString(json, "payload");
+                    if (sigB64.Length == 0) sigB64 = JsonTopString(json, "sig");
                     if (payloadB64.Length == 0) throw new Exception("服务器未提供签名清单");
                     if (sigB64.Length == 0)
                     {
-                        // NFR-2：无签名 = 不可信，宁可不下（老站点未配置私钥时走这里）
-                        throw new Exception("清单未签名（服务端未配置更新私钥），拒绝自动更新");
+                        // NFR-2：无签名 = 不可信，宁可不下这条站点通道
+                        //（下面还有 GitHub 热补丁渠道兜底，不至于彻底没法更新）
+                        throw new Exception("清单未签名（服务端未配置更新私钥），拒绝站点通道自动更新");
                     }
                     byte[] payload = Convert.FromBase64String(payloadB64);
                     if (!VerifyUpdateSig(payload, sigB64))
@@ -958,9 +1338,13 @@ public class MainForm : Form
                     string sha = JsonFind(payloadJson, "windows", "sha256");
                     if (ver.Length == 0 || url2.Length == 0) throw new Exception("清单里没有 Windows 版本信息");
                     if (url2.StartsWith("/")) url2 = origin + url2;
-                    if (CompareVersions(ver, AppVersion) > 0) AskUpdate(ver, url2, sizeS, sha, mv);
-                    else if (!silent) SetStatus("已是最新版本 " + AppVersion, Color.FromArgb(123, 224, 138));
-                    return;
+                    if (CompareVersions(ver, AppVersion) > 0)
+                    {
+                        AskUpdate(ver, url2, sizeS, sha, mv, false);
+                        return;
+                    }
+                    serverCurrent = true;
+                    break;
                 }
                 catch (Exception ex)
                 {
@@ -968,7 +1352,35 @@ public class MainForm : Form
                     Log("[!] 更新检查（" + Shorten(origin, 40) + "）：" + ex.Message);
                 }
             }
-            if (!silent) SetStatus("检查更新失败：" + lastErr, Color.FromArgb(255, 150, 150));
+            // ── FR-HOT-01：GitHub 热补丁渠道 ──
+            // 站点隧道挂着 / 清单没签名 / 站点版本停更，都不该把用户钉死在旧版上：
+            // 直接读本仓库的 GitHub Release（正规 CA 的 https，不走自签放行），
+            // 版本必须大于当前 AppVersion 才提示，下载后按 sha256 摘要核验再原子替换。
+            string ghNote = null;
+            try
+            {
+                GhRelease gh = FetchGitHubLatestWindows();
+                if (gh.Error != null) ghNote = gh.Error;
+                else if (gh.Has && CompareVersions(gh.Version, AppVersion) > 0)
+                {
+                    AskUpdate(gh.Version, gh.ExeUrl,
+                        gh.ExeSize > 0 ? gh.ExeSize.ToString() : "", gh.ExeSha256, 0, true);
+                    return;
+                }
+                else if (!gh.Has) ghNote = "最新 Release 没有 Windows exe 资产";
+            }
+            catch (Exception ghex) { ghNote = ghex.Message; }
+            if (ghNote != null) Log("[!] GitHub 热补丁渠道：" + ghNote);
+
+            if (!silent)
+            {
+                if (serverCurrent)
+                    SetStatus("已是最新版本 " + AppVersion + "（站点 + GitHub 双渠道已查）", Color.FromArgb(123, 224, 138));
+                else if (lastErr != null)
+                    SetStatus("检查更新失败：" + lastErr, Color.FromArgb(255, 150, 150));
+                else
+                    SetStatus("暂无新版本（GitHub：" + Shorten(ghNote, 60) + "）", Color.FromArgb(123, 224, 138));
+            }
         });
         t.IsBackground = true;
         t.Start();
@@ -1022,7 +1434,210 @@ public class MainForm : Form
         }
     }
 
-    private void AskUpdate(string ver, string url, string sizeS, string sha256, long manifestVersion)
+    // ══════════════════════════════════════════════════════════════════
+    // GitHub 热补丁渠道（FR-HOT-01）
+    // ══════════════════════════════════════════════════════════════════
+    private class GhRelease
+    {
+        public bool Has;
+        public string Version = "";
+        public string AssetName = "";
+        public string ExeUrl = "";
+        public long ExeSize;
+        public string ExeSha256 = "";
+        public string Error;
+    }
+
+    /// GitHub 下载/校验允许的域（正规 CA，不走自签放行名单）
+    private static readonly List<string> GitHubUpdateHosts = new List<string>(new string[] {
+        "github.com", "api.github.com",
+        "objects.githubusercontent.com", "release-assets.githubusercontent.com"
+    });
+
+    /// 拉本仓库最新 Release 的 Windows exe 资产信息。
+    /// 匿名 API 60 次/小时；设了 GH_TOKEN 环境变量（CI）则用 Bearer，5000 次/小时。
+    private static GhRelease FetchGitHubLatestWindows()
+    {
+        GhRelease r = new GhRelease();
+        try
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://api.github.com/repos/shihaoyu1/wxts-downloader/releases/latest");
+            req.UserAgent = "WxtsDownloader-HotPatch/1.0 (windows)";
+            req.Accept = "application/vnd.github+json";
+            req.Timeout = 15000;
+            req.ReadWriteTimeout = 20000;
+            string tok = Environment.GetEnvironmentVariable("GH_TOKEN");
+            if (!string.IsNullOrEmpty(tok)) req.Headers["Authorization"] = "Bearer " + tok;
+            try
+            {
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    string json = sr.ReadToEnd();
+                    ParseGitHubRelease(json, r);
+                }
+            }
+            catch (WebException wex)
+            {
+                HttpWebResponse er = wex.Response as HttpWebResponse;
+                int code = er != null ? (int)er.StatusCode : 0;
+                string body = "";
+                try { using (StreamReader sr = new StreamReader(wex.Response.GetResponseStream(), Encoding.UTF8)) body = sr.ReadToEnd(); }
+                catch { }
+                if (code == 404) { r.Error = "还没有任何 Release（404）"; return r; }
+                if (code == 403 || body.IndexOf("rate limit", StringComparison.OrdinalIgnoreCase) >= 0)
+                { r.Error = "github api rate-limited"; return r; }
+                r.Error = code > 0 ? ("github api HTTP " + code) : wex.Message;
+                return r;
+            }
+        }
+        catch (Exception ex) { r.Error = ex.Message; }
+        return r;
+    }
+
+    private static void ParseGitHubRelease(string json, GhRelease r)
+    {
+        Dictionary<string, object> root = JsonParseObj(json);
+        if (root == null) { r.Error = "release json 解析失败"; return; }
+        string tag = JsonStr(root.ContainsKey("tag_name") ? root["tag_name"] : null, "");
+        if (tag.Length == 0) { r.Error = "release 缺 tag_name"; return; }
+        r.Version = tag.TrimStart('v').TrimStart('V');
+        object assetsObj;
+        if (!root.TryGetValue("assets", out assetsObj)) return;
+        List<object> assets = assetsObj as List<object>;
+        if (assets == null) return;
+        foreach (object ao in assets)
+        {
+            Dictionary<string, object> a = ao as Dictionary<string, object>;
+            if (a == null) continue;
+            string name = JsonStr(a.ContainsKey("name") ? a["name"] : null, "");
+            if (name.Length == 0 || !name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;
+            r.Has = true;
+            r.AssetName = name;
+            r.ExeUrl = JsonStr(a.ContainsKey("browser_download_url") ? a["browser_download_url"] : null, "");
+            r.ExeSize = JsonLong(a.ContainsKey("size") ? a["size"] : null, 0);
+            string digest = JsonStr(a.ContainsKey("digest") ? a["digest"] : null, "");
+            if (digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+                r.ExeSha256 = digest.Substring(7).ToLowerInvariant();
+            break;
+        }
+    }
+
+    /// CI 端到端：--check-github-update [当前版本占位]。
+    /// 拿到确定答案（有更新且下载 URL 可达 / 确认无更新）→ 0；渠道故障 → 2；限流 → 3（软跳过）。
+    public static int RunGitHubUpdateCheck(string pretendCurrent)
+    {
+        string cur = string.IsNullOrEmpty(pretendCurrent) ? AppVersion : pretendCurrent;
+        try
+        {
+            GhRelease gh = FetchGitHubLatestWindows();
+            if (gh.Error != null)
+            {
+                Console.WriteLine("{\"ok\":false,\"current\":\"" + JsonEsc(cur) + "\",\"error\":\"" + JsonEsc(gh.Error) + "\"}");
+                return gh.Error == "github api rate-limited" ? 3 : 2;
+            }
+            bool has = gh.Has && CompareVersions(gh.Version, cur) > 0;
+            int head = -1;
+            if (has)
+            {
+                head = HeadStatus(gh.ExeUrl);
+                if (head != 200)
+                {
+                    Console.WriteLine("{\"ok\":false,\"current\":\"" + JsonEsc(cur) + "\",\"latest\":\"" + JsonEsc(gh.Version) +
+                        "\",\"exe_asset\":\"" + JsonEsc(gh.AssetName) + "\",\"head_status\":" + head + "}");
+                    return 2;
+                }
+            }
+            Console.WriteLine("{\"ok\":true,\"current\":\"" + JsonEsc(cur) + "\",\"latest\":\"" + JsonEsc(gh.Version) +
+                "\",\"exe_asset\":\"" + JsonEsc(gh.Has ? gh.AssetName : "") +
+                "\",\"size\":" + gh.ExeSize +
+                ",\"sha256\":\"" + gh.ExeSha256 + "\"" +
+                ",\"has_update\":" + (has ? "true" : "false") +
+                ",\"head_status\":" + head + "}");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("{\"ok\":false,\"current\":\"" + JsonEsc(cur) + "\",\"error\":\"" + JsonEsc(ex.Message) + "\"}");
+            return 2;
+        }
+    }
+
+    private static int HeadStatus(string url)
+    {
+        try
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "HEAD";
+            req.UserAgent = "WxtsDownloader-HotPatch/1.0 (windows)";
+            req.Timeout = 20000;
+            req.AllowAutoRedirect = true;
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                return (int)resp.StatusCode;
+        }
+        catch (WebException wex)
+        {
+            HttpWebResponse hr = wex.Response as HttpWebResponse;
+            return hr != null ? (int)hr.StatusCode : -1;
+        }
+        catch { return -1; }
+    }
+
+    /// CI 自检：--selftest-failure-report。合成一个失败任务，走一遍分类 + 报告生成，
+    /// 断言关键段落全部出现。0=通过 / 2=失败。
+    public static int RunFailureReportSelfTest()
+    {
+        try
+        {
+            FailureReport fr = new FailureReport();
+            fr.AppVersion = AppVersion;
+            fr.TaskId = "selftest" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            fr.Stage = "download";
+            fr.ErrorType = "link_expired";
+            fr.ErrorDescr = "服务器拒绝访问（HTTP 403）。链接可能过期";
+            fr.Advice = new List<string>(new string[] { "回站点文件页重新点「多线程」复制链接（30 分钟有效）" });
+            fr.Message = "selftest: 远程服务器返回了错误: (403) Forbidden";
+            fr.Url = "https://frp-jar.com:22016/api/dl/selftest.bin?sig=x";
+            fr.FileName = "selftest.bin";
+            fr.SavePath = "";
+            fr.TotalHuman = "1.0 MB";
+            fr.GotHuman = "256 KB";
+            fr.Phase = "Failed";
+            fr.Etag = "selftest-etag";
+            fr.SslMode = "SSL：自动修复（推荐）";
+            fr.Threads = "16";
+            fr.ChunkHuman = "512 KB";
+            fr.ProbeLine = "size=1.0MB ranges=true bps=131072 etag=selftest-etag";
+            fr.SourcesLine = "1 个源：1→https://frp-jar.com:22016/api/dl/…（失败 0）";
+            fr.FailedChunksNote = "重试后仍有 3 个分块失败";
+            fr.Retries = "11";
+            fr.StartedAt = DateTime.Now.AddSeconds(-5).ToString("o");
+            fr.CapturedAt = DateTime.Now.ToString("o");
+            fr.LogTail = new List<string>(new string[] { "[任务 abc] Downloading", "[x] 失败：(403) Forbidden" });
+            string text = fr.BuildText();
+            string path = Path.Combine(Path.GetTempPath(), "wxts-failure-report-selftest.txt");
+            File.WriteAllText(path, text, new UTF8Encoding(true));
+            string[] must = new string[]
+            {
+                "下载失败报告", "错误类型: link_expired", "建议处理",
+                "下载链接: https://frp-jar.com:22016", "已下载: 256 KB",
+                "机器可读附录", "\"task_id\"", "selftest"
+            };
+            int missing = 0;
+            foreach (string k in must)
+                if (text.IndexOf(k, StringComparison.Ordinal) < 0) { Console.WriteLine("missing marker: " + k); missing++; }
+            Console.WriteLine("{\"ok\":" + (missing == 0 ? "true" : "false") + ",\"path\":\"" + JsonEsc(path) +
+                "\",\"bytes\":" + text.Length + ",\"missing\":" + missing + "}");
+            return missing == 0 ? 0 : 2;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("{\"ok\":false,\"error\":\"" + JsonEsc(ex.Message) + "\"}");
+            return 2;
+        }
+    }
+
+    private void AskUpdate(string ver, string url, string sizeS, string sha256, long manifestVersion, bool fromGitHub)
     {
         DialogResult r = DialogResult.No;
         try
@@ -1030,17 +1645,20 @@ public class MainForm : Form
             Invoke(new Action(delegate
             {
                 r = MessageBox.Show(this,
-                    "发现新版本 " + ver + "（当前 " + AppVersion + "）。\n清单验签通过（RSA-SHA256）。\n现在下载并自动替换吗？",
+                    "发现新版本 " + ver + "（当前 " + AppVersion + "）。\n来源：" +
+                    (fromGitHub ? "GitHub Release（sha256 摘要核验）" : "文件站（RSA-SHA256 签名清单验签通过）") +
+                    "。\n现在下载并自动替换吗？",
                     "自动更新", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
             }));
         }
         catch { return; }
         if (r != DialogResult.Yes) return;
-        // 更新包地址必须 https 且域名在可信名单内（校验过的清单也一样，双保险）
+        // 更新包地址必须 https 且域名在对应渠道的可信名单内（校验过的清单也一样，双保险）
+        List<string> allow = fromGitHub ? GitHubUpdateHosts : PinnedHosts;
         try
         {
             Uri uu = new Uri(url);
-            if (uu.Scheme != Uri.UriSchemeHttps || !PinnedHosts.Contains(uu.Host))
+            if (uu.Scheme != Uri.UriSchemeHttps || !allow.Contains(uu.Host))
             {
                 SetStatus("已取消更新：更新地址不在可信站点名单内", Color.FromArgb(255, 150, 150));
                 Log("[!] 已取消更新：更新地址必须是 https 且属于可信站点，本次为 " + Shorten(url, 60));
@@ -1104,13 +1722,11 @@ public class MainForm : Form
                 psi2.WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden;
                 psi2.CreateNoWindow = true;
                 System.Diagnostics.Process.Start(psi2);
-                SettingSet("last_manifest_version", manifestVersion.ToString());
-                SaveSettings();
+                if (!fromGitHub) { SettingSet("last_manifest_version", manifestVersion.ToString()); SaveSettings(); }
                 BeginInvoke(new Action(delegate { Application.Exit(); }));
                 return;
             }
-            SettingSet("last_manifest_version", manifestVersion.ToString());
-            SaveSettings();
+            if (!fromGitHub) { SettingSet("last_manifest_version", manifestVersion.ToString()); SaveSettings(); }
             Log("[update] 新版本 " + ver + " 已就位，重启…");
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(cur));
             BeginInvoke(new Action(delegate { Application.Exit(); }));
@@ -1191,10 +1807,24 @@ public class MainForm : Form
     }
 
 
+    /// FR-RD-02：WS_EX_COMPOSITED —— 整个窗口（含子控件）由 DWM 一次性合成，
+    /// 消除自绘背景与控件交替重绘时肉眼可见的撕裂，且不改任何布局。
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            CreateParams cp = base.CreateParams;
+            cp.ExStyle |= 0x02000000;   // WS_EX_COMPOSITED
+            return cp;
+        }
+    }
+
     /// 把 Windows 标题栏切成深色，跟界面统一（Win10 1809+ 支持）
     /// 窗口底：深紫渐变 + 两团柔光，给上面的玻璃控件当底
     protected override void OnPaintBackground(PaintEventArgs e)
     {
+        e.Graphics.CompositingQuality = CompositingQuality.HighQuality;
+        e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
         Rectangle r = ClientRectangle;
         if (r.Width <= 0 || r.Height <= 0) { base.OnPaintBackground(e); return; }
         using (LinearGradientBrush br = new LinearGradientBrush(r,
@@ -1209,11 +1839,19 @@ public class MainForm : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
+        Graphics g0 = e.Graphics;
+        g0.CompositingQuality = CompositingQuality.HighQuality;
+        g0.PixelOffsetMode = PixelOffsetMode.HighQuality;
         if (banner != null)
         {
             Graphics g = e.Graphics;
-            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            g.DrawImage(banner, new Rectangle(0, 0, ClientSize.Width, BannerH));
+            EnsureBannerScaled(g);
+            // 画的是「按设备像素预渲染」的缓存位图，目标矩形映射回设备像素是 1:1，
+            // 不再每帧现场重采样 —— 高 DPI 下横幅发糊、忽明忽暗的源头就断在这里（FR-RD-03）。
+            if (bannerScaled != null)
+                g.DrawImage(bannerScaled, new Rectangle(0, 0, ClientSize.Width, BannerH));
+            else
+                g.DrawImage(banner, new Rectangle(0, 0, ClientSize.Width, BannerH));
             // 底部再叠一层渐变，保证标题文字压得住花纹
             Rectangle fade = new Rectangle(0, BannerH - 74, ClientSize.Width, 74);
             using (LinearGradientBrush br = new LinearGradientBrush(fade,
@@ -1241,6 +1879,40 @@ public class MainForm : Form
             using (Pen pen = new Pen(Color.FromArgb(70, 255, 226, 255), 1f))
                 g.DrawPath(pen, path);
         }
+    }
+
+    /// FR-RD-03：把横幅按「设备像素」预渲染成位图缓存（HighQualityBicubic + TileFlipXY
+    /// 防边缘渗透）。窗口宽度或 DPI 变了才重建，平时每帧只做一次 1:1 blit。
+    private void EnsureBannerScaled(Graphics refG)
+    {
+        try
+        {
+            float dpi = refG.DpiX;
+            if (bannerScaled != null && bannerScaledW == ClientSize.Width &&
+                Math.Abs(bannerScaledDpi - dpi) < 0.5f) return;
+            int dw = Math.Max(1, (int)Math.Round(ClientSize.Width * dpi / 96.0));
+            int dh = Math.Max(1, (int)Math.Round(BannerH * dpi / 96.0));
+            Bitmap bmp = new Bitmap(dw, dh);
+            using (Graphics bg = Graphics.FromImage(bmp))
+            {
+                bg.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                bg.SmoothingMode = SmoothingMode.AntiAlias;
+                bg.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                bg.CompositingQuality = CompositingQuality.HighQuality;
+                using (ImageAttributes ia = new ImageAttributes())
+                {
+                    ia.SetWrapMode(WrapMode.TileFlipXY);
+                    bg.DrawImage(banner, new Rectangle(0, 0, dw, dh),
+                        0, 0, banner.Width, banner.Height, GraphicsUnit.Pixel, ia);
+                }
+            }
+            Image old = bannerScaled;
+            bannerScaled = bmp;
+            bannerScaledW = ClientSize.Width;
+            bannerScaledDpi = dpi;
+            if (old != null) { try { old.Dispose(); } catch { } }
+        }
+        catch { bannerScaled = null; }
     }
 
     private static GraphicsPath RoundPath(Rectangle r, int radius)
@@ -1296,10 +1968,48 @@ public class MainForm : Form
             catch (InvalidOperationException) { }
             return;
         }
-        logBox.AppendText(s + "\n");
-        logBox.SelectionStart = logBox.TextLength;
-        logBox.ScrollToCaret();
+        lock (logLock)
+        {
+            logTail.Add(s);                        // 失败报告要带「最近日志」
+            if (logTail.Count > 80) logTail.RemoveAt(0);
+            pendingLogs.Enqueue(s);
+            if (logFlushTimer != null) logFlushTimer.Enabled = true;
+        }
     }
+
+    /// FR-RD-02：把积压的日志一次性画完：先关重绘，批量 AppendText，
+    /// 再开重绘并滚到末尾 —— RichTextBox 逐行刷新的闪烁/撕裂从这里消失。
+    private void FlushPendingLogs()
+    {
+        if (IsDisposed || logBox == null) return;
+        List<string> batch;
+        lock (logLock)
+        {
+            if (pendingLogs.Count == 0) { if (logFlushTimer != null) logFlushTimer.Enabled = false; return; }
+            batch = new List<string>(pendingLogs);
+            pendingLogs.Clear();
+        }
+        try
+        {
+            SendMessage(logBox.Handle, 0x000B /* WM_SETREDRAW */, IntPtr.Zero, IntPtr.Zero);
+            try
+            {
+                for (int i = 0; i < batch.Count; i++) logBox.AppendText(batch[i] + "\n");
+                logBox.SelectionStart = logBox.TextLength;
+                logBox.ScrollToCaret();
+            }
+            finally
+            {
+                SendMessage(logBox.Handle, 0x000B, new IntPtr(1), IntPtr.Zero);
+                logBox.Invalidate(true);
+            }
+        }
+        catch { }
+        lock (logLock) { if (logFlushTimer != null) logFlushTimer.Enabled = pendingLogs.Count > 0; }
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
     private void SetStatus(string s, Color? c = null)
     {
@@ -1396,6 +2106,7 @@ public class MainForm : Form
         running = true;
         canceling = false;
         startBtn.Text = "停止";
+        lock (logLock) { pendingLogs.Clear(); logTail.Clear(); }
         logBox.Clear();
         SetStatus("探测文件大小…");
         SetSpeed("");
@@ -1426,7 +2137,20 @@ public class MainForm : Form
             SetTaskState("Probing");
             EmitEvent("task.created", "\"src\":\"gui\"");
             ProbeInfo pi = null;
-            try { pi = ProbeDetailed(url); }
+            try
+            {
+                string effUrl = url;
+                pi = ProbeAutoHttps(url, out effUrl);   // FR-SRV-01：隧道 http 501 → 自动升 https
+                if (!string.Equals(effUrl, url, StringComparison.Ordinal))
+                {
+                    Log("[!] 隧道已启用自动 HTTPS（HTTP 访问被 501 拒绝），已自动改用 https 重试（FR-SRV-01）");
+                    url = effUrl;
+                    urls[0] = effUrl;
+                    taskUrl = effUrl;
+                    if (urls.Count == 1)
+                    { try { BeginInvoke(new Action(delegate { urlBox.Text = effUrl; })); } catch { } }
+                }
+            }
             catch (WebException we)
             {
                 if (we.Response != null) we.Response.Close();
@@ -1448,6 +2172,7 @@ public class MainForm : Form
                 }
                 else throw;
             }
+            if (pi != null) lastProbe = pi;   // 失败报告里带上真实探测结果
             if (pi.Error != null) throw new Exception("探测失败：" + pi.Error);
             if (pi.NotModified) pi.Size = -1;   // 上层用 sidecar 处理，这里视为拿不到大小
             if (pi.Size <= 0) throw new Exception("拿不到文件大小（链接可能无效或已过期）");
@@ -1458,6 +2183,9 @@ public class MainForm : Form
             if (!ctrlRanges)
                 Log("[!] 服务器不支持分段（Accept-Ranges 缺失），降级为单连接（ranges=false，FR-GEN-03）");
             Interlocked.Exchange(ref gotTotal, 0);
+            Interlocked.Exchange(ref retryTotal, 0);   // FR-FAIL-01：失败报告的统计口径
+            failedChunksCount = 0;
+            lastHttpStatus = 0;
 
             // ── FR-GEN-04 多源准入：逐个探测，总长完全一致才纳入；不一致记原因并忽略 ──
             List<SourceState> alive = new List<SourceState>();
@@ -1466,9 +2194,10 @@ public class MainForm : Form
                 if (u == url) { alive.Add(new SourceState { Url = u }); continue; }
                 try
                 {
-                    ProbeInfo pj = ProbeDetailed(u);
+                    string ueff = u;
+                    ProbeInfo pj = ProbeAutoHttps(u, out ueff);   // FR-SRV-01：镜像同样自动升 https
                     if (pj.Error == null && pj.Size == pi.Size)
-                        alive.Add(new SourceState { Url = u });
+                        alive.Add(new SourceState { Url = ueff });
                     else
                         Log("[!] 源不一致，忽略：" + Shorten(u, 50) + "（" +
                             (pj.Error != null ? pj.Error : "大小 " + Human(pj.Size) + " ≠ " + Human(pi.Size)) + "，FR-GEN-04）");
@@ -1661,6 +2390,7 @@ public class MainForm : Form
             }
             if (failedChunks.Count > 0 || err != null)
             {
+                failedChunksCount = failedChunks.Count;   // FR-FAIL-01：进失败报告
                 SetTaskState("Failed");
                 EmitEvent("task.failed", "\"error\":\"chunks_failed\"");
                 RunHook("on_download_error");
@@ -1753,6 +2483,7 @@ public class MainForm : Form
                     SetVerify(0, "校验失败：sha256 与旁挂不符");
                     Log("[!] 旁挂校验和不符：期望 " + Shorten(expectSha, 20) + " 实得 " + Shorten(shaHex, 20) + "（强校验失败，不改名）");
                     SetStatus("下载失败（校验和不符）", Color.FromArgb(255, 120, 120));
+                    RecordFailure("verify", new Exception("旁挂校验和不符（checksum_mismatch）：期望 " + Shorten(expectSha, 20) + " 实得 " + Shorten(shaHex, 20)));
                     return;
                 }
                 verifyState = "strong";
@@ -1799,6 +2530,7 @@ public class MainForm : Form
                 EmitEvent("task.failed", "\"error\":\"" + JsonEsc(ex.Message) + "\"");
                 RunHook("on_download_error");
             }
+            RecordFailure(taskState == "Verifying" ? "verify" : "download", ex);   // FR-FAIL-01：结构化失败报告
             running = false;
             if (IsSslError(ex))
             {
@@ -2018,6 +2750,40 @@ public class MainForm : Form
         return pi;
     }
 
+    // ── FR-SRV-01：SakuraFrp 类隧道启用了「自动 HTTPS」，用 HTTP 访问会吃 501。──
+    // 只对内置站点域名（frp-jar.com / 回退 IP）做 http→https 自动升级，别的站不碰。
+    private static bool IsTunnelHost(string url)
+    {
+        try
+        {
+            string host = new Uri(url).Host;
+            lock (certLock) { return PinnedHosts.Contains(host); }
+        }
+        catch { return false; }
+    }
+
+    /// 探测，必要时自动把内置隧道域名从 http 升级成 https 重试（FR-SRV-01）。
+    /// effUrl 返回实际成功的那个链接（调用方应改用它继续下载）。
+    private static ProbeInfo ProbeAutoHttps(string url, out string effUrl)
+    {
+        effUrl = url;
+        ProbeInfo pi = ProbeDetailed(url);
+        if (pi.Error != null
+            && pi.Error.IndexOf("(501)", StringComparison.Ordinal) >= 0
+            && url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            && IsTunnelHost(url))
+        {
+            string up = "https://" + url.Substring("http://".Length);
+            ProbeInfo pj = ProbeDetailed(up);
+            if (pj.Error == null)
+            {
+                effUrl = up;
+                return pj;
+            }
+        }
+        return pi;
+    }
+
     private static int SuggestThreads(ProbeInfo pi)
     {
         if (pi == null || pi.Error != null || pi.Size <= 0) return 0;
@@ -2054,7 +2820,9 @@ public class MainForm : Form
         // C-16：连接上限统一由 TuneDownloader / MakeRequest 的 ServicePoint 去抬，这里不再单独写
         Thread t = new Thread(delegate ()
         {
-            ProbeInfo pi = ProbeDetailed(url);
+            string effUrl = url;
+            ProbeInfo pi = ProbeAutoHttps(url, out effUrl);   // FR-SRV-01：隧道 http→https 自动升级
+            bool upgraded = !string.Equals(effUrl, url, StringComparison.Ordinal);
             try
             {
                 BeginInvoke(new Action(delegate
@@ -2062,6 +2830,8 @@ public class MainForm : Form
                     if (seq != probeSeq) return;   // 已经换了链接，丢弃旧结果
                     lastProbe = pi;
                     ShowProbeResult(pi);
+                    if (upgraded && probeLabel != null)
+                        probeLabel.Text += "（隧道需 https，已自动升级）";
                 }));
             }
             catch { }
@@ -2323,6 +3093,7 @@ public class MainForm : Form
                 {
                     HttpWebResponse errResp = wex.Response as HttpWebResponse;
                     int code = errResp != null ? (int)errResp.StatusCode : 0;
+                    lastHttpStatus = code;   // FR-FAIL-01：失败原因分类口径
                     wex.Response.Close();
                     // FR-DL-05：按错误类型分层，不搞统一计数
                     if (code == 401 || code == 403)
@@ -2337,6 +3108,7 @@ public class MainForm : Form
                 if (src != null && Interlocked.Increment(ref src.Fails) == 3)
                     Log("[!] 源不稳定，暂时绕开：" + Shorten(src.Url, 60));
                 if (IsSslError(ex)) EnableCompatibleTls(true);
+                Interlocked.Increment(ref retryTotal);   // FR-FAIL-01：块级重试统计
                 if (++attempt > maxAttempts) throw;
                 // FR-DL-05：指数退避 + jitter（可注入随机源、固定种子可复现）
                 int backoff = 250 << Math.Min(attempt, 4);
@@ -2463,6 +3235,8 @@ public class ProgressPanel : Panel
     {
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.CompositingQuality = CompositingQuality.HighQuality;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         Rectangle r = new Rectangle(0, 0, Width, Height);
         using (GraphicsPath p = Round(r, Height / 2))
         using (SolidBrush bg = new SolidBrush(Color.FromArgb(44, 30, 66)))
@@ -2525,6 +3299,8 @@ public class GlassButton : Control
     {
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.CompositingQuality = CompositingQuality.HighQuality;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
         bool down = Capture && ClientRectangle.Contains(PointToClient(Cursor.Position));
         using (GraphicsPath path = Round(r, Radius))
@@ -2653,6 +3429,8 @@ public class SpeedChart : Control
     {
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.CompositingQuality = CompositingQuality.HighQuality;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
         using (GraphicsPath p = RoundRect(r, 9))
         using (SolidBrush bg = new SolidBrush(Color.FromArgb(26, 17, 40)))
@@ -2708,5 +3486,113 @@ public class SpeedChart : Control
         if (v < 1024L * 1024) return (v / 1024.0).ToString("0") + " KB";
         if (v < 1024L * 1024 * 1024) return (v / 1048576.0).ToString("0.0") + " MB";
         return (v / 1073741824.0).ToString("0.00") + " GB";
+    }
+}
+
+/// <summary>
+/// FR-FAIL-01/02：结构化失败报告。文本形态给人看，末尾附机器可读 JSON 便于脚本/反馈收集。
+/// </summary>
+public class FailureReport
+{
+    public string AppVersion = "";
+    public string TaskId = "";
+    public string Stage = "";
+    public string ErrorType = "";
+    public string ErrorDescr = "";
+    public string Message = "";
+    public string Url = "";
+    public string FileName = "";
+    public string SavePath = "";
+    public string TotalHuman = "";
+    public string GotHuman = "";
+    public string Phase = "";
+    public string Etag = "";
+    public string SslMode = "";
+    public string Threads = "";
+    public string ChunkHuman = "";
+    public string ProbeLine = "";
+    public string SourcesLine = "";
+    public string FailedChunksNote = "";
+    public string Retries = "";
+    public string StartedAt = "";
+    public string CapturedAt = "";
+    public List<string> Advice;
+    public List<string> LogTail;
+
+    public string BuildText()
+    {
+        StringBuilder sb = new StringBuilder();
+        sb.AppendLine("妄想天使 · 多线程下载器 —— 下载失败报告");
+        sb.AppendLine("======================================================");
+        sb.AppendLine("生成时间: " + CapturedAt);
+        sb.AppendLine("应用版本: " + AppVersion + "    任务ID: " + TaskId);
+        sb.AppendLine("失败阶段: " + Stage + "    任务状态: " + Phase);
+        sb.AppendLine();
+        sb.AppendLine("【一、失败原因】");
+        sb.AppendLine("错误类型: " + ErrorType + " —— " + ErrorDescr);
+        sb.AppendLine("原始信息: " + (Message.Length > 0 ? Message.Replace("\r", " ").Replace("\n", " ") : "（无）"));
+        if (Advice != null && Advice.Count > 0)
+        {
+            sb.AppendLine("建议处理:");
+            for (int i = 0; i < Advice.Count; i++) sb.AppendLine("  · " + Advice[i]);
+        }
+        sb.AppendLine();
+        sb.AppendLine("【二、任务信息】");
+        sb.AppendLine("下载链接: " + (Url.Length > 0 ? Url : "（无）"));
+        sb.AppendLine("文件名: " + (FileName.Length > 0 ? FileName : "（未确定）"));
+        sb.AppendLine("保存位置: " + (SavePath.Length > 0 ? SavePath : "（未确定）"));
+        sb.AppendLine("总大小: " + (TotalHuman.Length > 0 ? TotalHuman : "未知") +
+                      "    已下载: " + (GotHuman.Length > 0 ? GotHuman : "0 B"));
+        sb.AppendLine("资源ETag: " + (Etag.Length > 0 ? Etag : "（无）"));
+        sb.AppendLine();
+        sb.AppendLine("【三、探测与网络环境】");
+        sb.AppendLine("探测结果: " + ProbeLine);
+        sb.AppendLine("SSL模式: " + SslMode + "    连接数: " + Threads +
+                      "    分块: " + (ChunkHuman.Length > 0 ? ChunkHuman : "-"));
+        sb.AppendLine("多源状态: " + SourcesLine);
+        sb.AppendLine("重试统计: 块级重试 " + Retries + " 次" + (FailedChunksNote.Length > 0 ? "；" + FailedChunksNote : ""));
+        sb.AppendLine("开始时间: " + (StartedAt.Length > 0 ? StartedAt : "-"));
+        sb.AppendLine();
+        sb.AppendLine("【四、最近日志】");
+        if (LogTail != null && LogTail.Count > 0)
+        {
+            for (int i = 0; i < LogTail.Count; i++) sb.AppendLine("  " + LogTail[i]);
+        }
+        else sb.AppendLine("  （无）");
+        sb.AppendLine();
+        sb.AppendLine("—— 机器可读附录（JSON） ——");
+        sb.Append(BuildJson());
+        sb.AppendLine();
+        return sb.ToString();
+    }
+
+    public string BuildJson()
+    {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\"task_id\":\"").Append(MainForm.JsonEsc(TaskId))
+          .Append("\",\"app_version\":\"").Append(MainForm.JsonEsc(AppVersion))
+          .Append("\",\"stage\":\"").Append(MainForm.JsonEsc(Stage))
+          .Append("\",\"state\":\"").Append(MainForm.JsonEsc(Phase))
+          .Append("\",\"error_type\":\"").Append(MainForm.JsonEsc(ErrorType))
+          .Append("\",\"error\":\"").Append(MainForm.JsonEsc(Message))
+          .Append("\",\"url\":\"").Append(MainForm.JsonEsc(Url))
+          .Append("\",\"file\":\"").Append(MainForm.JsonEsc(FileName))
+          .Append("\",\"save_path\":\"").Append(MainForm.JsonEsc(SavePath))
+          .Append("\",\"total\":\"").Append(MainForm.JsonEsc(TotalHuman))
+          .Append("\",\"got\":\"").Append(MainForm.JsonEsc(GotHuman))
+          .Append("\",\"ssl_mode\":\"").Append(MainForm.JsonEsc(SslMode))
+          .Append("\",\"threads\":\"").Append(MainForm.JsonEsc(Threads))
+          .Append("\",\"etag\":\"").Append(MainForm.JsonEsc(Etag))
+          .Append("\",\"retries\":\"").Append(MainForm.JsonEsc(Retries))
+          .Append("\",\"started_at\":\"").Append(MainForm.JsonEsc(StartedAt))
+          .Append("\",\"captured_at\":\"").Append(MainForm.JsonEsc(CapturedAt))
+          .Append("\"}");
+        return sb.ToString();
+    }
+
+    public string SuggestFileName()
+    {
+        string id = TaskId != null && TaskId.Length > 8 ? TaskId.Substring(0, 8) : (TaskId ?? "task");
+        return "wxts失败报告-" + id + "-" + DateTime.Now.ToString("HHmmss") + ".txt";
     }
 }

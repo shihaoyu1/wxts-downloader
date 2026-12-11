@@ -30,6 +30,13 @@
 - **ETag 侧车**：下载完成后写 `<文件>.wxts.etag`；同一文件再遇到 `304 Not Modified` 直接跳过重复下载
 - **签名更新链**：`/api/tool-version` 返回 RSA-SHA256 签名清单（版本+大小+sha256+防回滚版本号）；客户端内嵌公钥**先验签、再落盘、再原子替换**，旧版本留 `.previous` 槽位可回退
 
+2.12 版起，围绕「翻车也能自救」补了四件事：
+
+- **下载失败原因报告（FR-FAIL）**：任何一步失败（SSL 握手 / 链接过期 403 / 磁盘满 / 服务器资源中途变更 / 校验不过 / 分块重试尽……）都会归类成明确的错误类型 + 建议处理，自动落盘一份报告，主界面新增「失败报告」按钮**一键导出**（文本给人看，末尾附机器可读 JSON）；`--selftest-failure-report` 已进 CI
+- **GitHub 热补丁更新渠道（FR-HOT）**：站点隧道挂着、清单未签名、站点版本停更——任何一种都不再把你钉死在旧版上：客户端会再查一遍**本仓库的 GitHub Release**，有新版照常提示（正规 CA https + sha256 摘要核验 + 原子替换），与站点签名清单双通道互为备份；`--check-github-update [版本]` 可命令行自检整条链路（已进 CI）
+- **渲染质量修复（FR-RD，不改任何布局）**：**根因修复——`app.config` 里的 PMV2 开关节名原先误写成 `ApplicationConfigurationEntry`（官方节名是 `…ConfigurationSection`），WinForms 的 PerMonitorV2 从未真正生效**，高 DPI / 多屏 DPI 下窗口被 DWM 位图拉伸才是文字模糊的源头；现改为正确节名 + 裸 exe 启动自动补写该开关 + 进程级 `SetProcessDpiAwarenessContext` 兜底；另加 `WS_EX_COMPOSITED` + 日志批量重绘（WM_SETREDRAW）消除闪烁撕裂、横幅按设备像素预渲染不再每帧重采样、全部自绘路径统一 HighQuality 质量档
+- **隧道 501 自愈（FR-SRV）**：SakuraFrp 隧道开了「自动 HTTPS」，`http://` 访问会吃 501 —— 现在探测/下载/镜像全程自动升级 `https://` 重试（只对内置隧道域名生效，别的站不碰）；顺带修了客户端只读顶层 `payload/sig`、不认服务端 v2 嵌套 `manifest` 契约的问题（C-17）
+
 还顺带解决了几个容易踩的坑：
 
 - .NET `HttpWebRequest` 默认**同一主机只并发 2 条连接**（`DefaultConnectionLimit = 2`），界面上选 32 线程实际只有 2 条在跑
@@ -150,7 +157,7 @@ python site/server.py --port 8000
 - Windows 版依赖 .NET Framework 4.x；安卓版最低 API 24
 - 多源要求各镜像**文件大小完全一致**，否则自动忽略
 - 安卓端更新走「下载完整 APK → 系统安装器」，不做运行时二进制热补丁（APK 完整性由系统校验）
-- 服务端未配置 `update_key.json` 私钥时，客户端会提示「清单未签名」并拒绝自动更新（安全默认，不降级）
+- 服务端未配置 `update_key.json` 私钥时，站点通道会提示「清单未签名」并拒绝该通道的自动更新（安全默认，不降级）；**GitHub 热补丁渠道不受影响**，仍可从本仓库 Release 更新 Windows 版
 
 ---
 

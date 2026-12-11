@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
-  <assemblyIdentity version="2.11.0.0" name="WxtsDownloader.app" />
+  <assemblyIdentity version="2.12.0.0" name="WxtsDownloader.app" />
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
       <!-- FR-TX-01（规格 §4.H）：DPI 感知 —— PerMonitorV2 优先、回落 PerMonitor；
