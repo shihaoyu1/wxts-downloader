@@ -69,7 +69,7 @@ import javax.net.ssl.X509TrustManager;
 
 /* JADX INFO: loaded from: classes.dex */
 public class MainActivity extends Activity {
-    public static final String AppVersion = "2.11";
+    public static final String AppVersion = "2.12";
     private static final int REQ_PICK_DIR = 1001;
     private static final int DEFAULT_THREADS = 16;
     /** 可选连接数：单连 / 普通 / 极限 / 过载（“1 单连”给不支持分段的源用） */
@@ -502,6 +502,35 @@ private static final String DISCLAIMER =
     private int probeSeq = 0;
     /* 探测时从 Content-Disposition 拿到的文件名（压缩包内单文件直链的 URL 里没有文件名） */
     private String probedFileName = null;
+    /* 上次测速的采样窗口（秒）/字节数：太短时提示「仅供参考」，别再虚报 */
+    private volatile double probeSampleSecs = 0;
+    private volatile long probeSampleBytes = 0;
+
+    /** 计时（下载进度的「已用」）：mm:ss，超过一小时 h:mm:ss */
+    private static String fmtDur(double secs) {
+        long t = (long) Math.max(0, Math.round(secs));
+        long h = t / 3600;
+        long m = (t % 3600) / 60;
+        long s = t % 60;
+        if (h > 0) return String.format("%d:%02d:%02d", h, m, s);
+        return String.format("%d:%02d", m, s);
+    }
+
+    /** 预计剩余时间：跟电脑版同一套口语 */
+    private static String fmtEta(double secs) {
+        if (secs < 1) return "1 秒内";
+        if (secs < 60) return Math.round(secs) + " 秒";
+        if (secs >= 3600) {
+            int hh = (int) (secs / 3600);
+            int mm = (int) Math.round((secs - hh * 3600) / 60);
+            if (mm == 60) { hh++; mm = 0; }
+            return hh + " 小时 " + mm + " 分";
+        }
+        int m = (int) (secs / 60);
+        int s = (int) Math.round(secs - m * 60);
+        if (s == 60) { m++; s = 0; }
+        return m + " 分 " + s + " 秒";
+    }
 
     /** 输入停 800ms 自动检测：能不能下、多大、支不支持分段、单连接多快、建议几条线程 */
     private void scheduleProbe() {
@@ -557,16 +586,29 @@ private static final String DISCLAIMER =
                     byte[] buf = new byte[65536];
                     long got = 0;
                     int n;
+                    long firstAt = -1;
+                    // 测速要测稳定段：至少 1.2 秒（4MB 封顶），从「读到第一个字节」开始计时，
+                    // 不再拿开头几百 KB 的突发当全程速度（以前会虚报成几十 MB/s）
                     while ((n = in.read(buf)) > 0) {
+                        if (firstAt < 0) {
+                            firstAt = System.currentTimeMillis();
+                        }
                         got += n;
-                        if (got >= 512 * 1024) {
+                        long since = System.currentTimeMillis() - firstAt;
+                        if (since >= 1200 && got >= 256 * 1024) {
+                            break;
+                        }
+                        if (got >= 4L * 1024 * 1024) {
                             break;
                         }
                     }
                     in.close();
                     c.disconnect();
-                    double secs = Math.max(0.05, (System.currentTimeMillis() - t0) / 1000.0);
+                    long elapsed = firstAt > 0 ? System.currentTimeMillis() - firstAt : 0;
+                    double secs = Math.max(0.25, elapsed / 1000.0);
                     bps = got / secs;
+                    probeSampleSecs = secs;
+                    probeSampleBytes = got;
                 } catch (Exception e) {
                     err = e.getMessage();
                 }
@@ -605,13 +647,18 @@ private static final String DISCLAIMER =
             return;
         }
         int sug = suggestThreads(size, bps);
+        String note = "";
+        if (probeSampleSecs > 0 && probeSampleSecs < 0.6) {
+            note = "（测速样本短，仅供参考）";
+        } else if (bps > 1024) {
+            note = "（单连接约 " + fmtEta(size / bps) + "，多开更快）";
+        }
         probeLabel.setTextColor(0xFF7BE08A);
-        probeLabel.setText("✓ 可下载 · " + human(size) + " · 支持分段 · 单连接 " + human((long) bps) + "/s · 建议 " + sug + " 线程");
+        probeLabel.setText("✓ 可下载 · " + human(size) + " · 支持分段 · 单连接 " + human((long) bps) + "/s · 建议 " + sug + " 线程" + note);
         selectThreadsByValue(sug);
     }
 
-    private static int suggestThreads(long size, double bps) {
-        if (size <= 2L * 1024 * 1024) return 8;
+    private static int suggestThreads(long size, double bps) {        if (size <= 2L * 1024 * 1024) return 8;
         int t;
         if (bps >= 5e6) t = 8;
         else if (bps >= 2e6) t = 12;
@@ -1292,7 +1339,14 @@ private static final String DISCLAIMER =
                 while (MainActivity.this.running && !MainActivity.this.canceling) {
                     long j3 = MainActivity.this.gotBytes.get();
                     final int i3 = jProbeSize > 0 ? Math.min(1000, (int) ((1000 * j3) / jProbeSize)) : 0;
-                    final String str3 = MainActivity.human(j3) + " / " + MainActivity.human(jProbeSize) + "  " + (((double) i3) / 10.0d) + "%  " + MainActivity.this.speedText(j3);
+                    double elapsedSecs = Math.max(0.1, (System.currentTimeMillis() - MainActivity.this.startTime) / 1000.0);
+                    double avgBps = j3 / elapsedSecs;
+                    String etaText = "";
+                    if (jProbeSize > 0 && avgBps > 1024 && j3 < jProbeSize) {
+                        etaText = "  ·  预计剩余 " + MainActivity.fmtEta((jProbeSize - j3) / avgBps);
+                    }
+                    final String str3 = MainActivity.human(j3) + " / " + MainActivity.human(jProbeSize) + "  " + (((double) i3) / 10.0d) + "%"
+                            + "  ·  已用 " + MainActivity.fmtDur(elapsedSecs) + etaText + "  " + MainActivity.this.speedText(j3);
                     // 折线采样：网络速度（按两次采样的差值）+ 磁盘剩余
                     long nowAt = System.currentTimeMillis();
                     double dt = Math.max(0.2, (nowAt - MainActivity.this.lastSampleAt) / 1000.0);

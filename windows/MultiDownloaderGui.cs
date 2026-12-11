@@ -207,7 +207,7 @@ public class MainForm : Form
     private readonly List<HttpWebRequest> activeRequests = new List<HttpWebRequest>();
     private Image banner;
     private const int BannerH = 138;
-    public const string AppVersion = "2.12";
+    public const string AppVersion = "2.14";
     private TextBox saveDirBox;
     private GlassButton browseBtn;
     private GlassButton updateBtn;
@@ -2584,9 +2584,16 @@ public class MainForm : Form
                 if (permille < 0) permille = 0;
                 if (permille > 1000) permille = 1000;
                 double secs = Math.Max(0.1, (DateTime.Now - startedAt).TotalSeconds);
+                double avgBps = done / secs;
+                string etaText = "";
+                if (total > 0 && avgBps > 1024 && shown < total)
+                {
+                    etaText = " · 预计剩余 " + FmtEta((total - shown) / avgBps);
+                }
                 SetProgress(permille);
-                SetStatus(Human(shown) + " / " + Human(total) + "   " + (permille / 10.0).ToString("0.0") + "%");
-                SetSpeed("当前 " + Human((long)netSmooth) + "/s · 平均 " + Human((long)(done / secs)) + "/s");
+                SetStatus(Human(shown) + " / " + Human(total) + "   " + (permille / 10.0).ToString("0.0") + "%"
+                          + " · 已用 " + FmtDur(secs) + etaText);
+                SetSpeed("当前 " + Human((long)netSmooth) + "/s · 平均 " + Human((long)avgBps) + "/s");
             }
             netSmooth = netSmooth * 0.55 + netBps * 0.45;
             if (chart != null) chart.Push(netSmooth, FreeGB());
@@ -2621,6 +2628,8 @@ public class MainForm : Form
         public long Size;
         public bool Ranges;
         public double BytesPerSec;
+        public double SampleSecs;    // 实际测速窗口（秒）：太短时提示「仅供参考」
+        public long SampleBytes;     // 窗口内实际收到的字节
         public string Error;
         public string FileName;
         public string Etag;          // FR-GEN-03：下载引擎 If-Range 绑定用
@@ -2712,17 +2721,29 @@ public class MainForm : Form
                     pi.Ranges = resp.StatusCode == HttpStatusCode.PartialContent;
                     pi.Size = pi.Ranges ? ParseTotal(resp.Headers["Content-Range"]) : resp.ContentLength;
                 }
+                // C-19：测速要测「稳定段」，别拿开头 512KB 的突发当全程速度。
+                // 以前只要收满 512KB 就停，缓冲好的链路几十毫秒就够 → 报出几十 MB/s，
+                // 线程建议和「约几秒」全都虚高。现在：至少测 1.2 秒（4MB 封顶），
+                // 并且从「读到第一个字节」开始计时（扣掉建连和 TTFB）。
                 byte[] buf = new byte[65536];
                 long got = 0;
                 int n;
+                double firstAt = -1;
+                const long cap = 4L * 1024 * 1024;
                 while ((n = s.Read(buf, 0, buf.Length)) > 0)
                 {
+                    if (firstAt < 0) firstAt = sw.Elapsed.TotalSeconds;
                     got += n;
-                    if (got >= sample) break;
+                    double sinceFirst = sw.Elapsed.TotalSeconds - firstAt;
+                    if (sinceFirst >= 1.2 && got >= 256 * 1024) break;
+                    if (got >= cap) break;
                 }
                 sw.Stop();
-                double secs = Math.Max(0.05, sw.Elapsed.TotalSeconds);
+                double measured = firstAt >= 0 ? (sw.Elapsed.TotalSeconds - firstAt) : 0;
+                double secs = Math.Max(0.25, measured);
                 pi.BytesPerSec = got / secs;
+                pi.SampleSecs = secs;
+                pi.SampleBytes = got;
             }
         }
         catch (WebException wex)
@@ -2864,17 +2885,37 @@ public class MainForm : Form
         }
         int sug = SuggestThreads(pi);
         double eta = pi.BytesPerSec > 0 ? pi.Size / pi.BytesPerSec : 0;
+        string note = "";
+        if (pi.SampleSecs > 0 && pi.SampleSecs < 0.6)
+            note = "（测速样本短，仅供参考）";
+        else if (eta > 0)
+            note = "（单连接约 " + FmtEta(eta) + "，多开更快）";
         probeLabel.ForeColor = Color.FromArgb(123, 224, 138);
         probeLabel.Text = "✓ 可下载 · " + Human(pi.Size) + " · 支持分段 · 单连接 " + speed +
-                          " · 建议 " + sug + " 线程" +
-                          (eta > 0 ? "（约 " + FmtEta(eta / sug) + "）" : "");
+                          " · 建议 " + sug + " 线程" + note;
         SelectThreadsByValue(sug);
+    }
+
+    /// 计时格式（下载进度里的「已用」）：mm:ss，超过一小时 h:mm:ss
+    private static string FmtDur(double secs)
+    {
+        long t = (long)Math.Max(0, Math.Round(secs));
+        long h = t / 3600, m = (t % 3600) / 60, s = t % 60;
+        if (h > 0) return h + ":" + m.ToString("00") + ":" + s.ToString("00");
+        return m + ":" + s.ToString("00");
     }
 
     private static string FmtEta(double secs)
     {
         if (secs < 1) return "1 秒内";
         if (secs < 60) return Math.Round(secs) + " 秒";
+        if (secs >= 3600)
+        {
+            int hh = (int)(secs / 3600);
+            int mm = (int)Math.Round((secs - hh * 3600) / 60);
+            if (mm == 60) { hh++; mm = 0; }
+            return hh + " 小时 " + mm + " 分";
+        }
         int m = (int)(secs / 60);
         int s = (int)Math.Round(secs - m * 60);
         if (s == 60) { m++; s = 0; }

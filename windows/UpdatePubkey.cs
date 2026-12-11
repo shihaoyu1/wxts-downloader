@@ -4,6 +4,6 @@
 internal static class UpdateKey
 {
     public const int KeyBits = 2048;
-    public const string N_B64 = "rgYDBAvrLV2Gg61EFOMYJFK4zGKaLrOJQ0Jh03yciU7Yzf19tKo0++ZyuuSBWlHAbxCZlgouNeWMcvhYvm2BowW3kBXQjboZwq4mI1D2ZVE3k9+gjdPUZ2I60cYFnoqvENaMPYFjCERK9tMXm814z2JeIhi4qzYPWFGlmSS9X8FInKIQ4lm+NCLOTheGk7+DxFWpwLEhAnVlaes4enFa0xWa8kJDdvZEbbpoml1PxTpWzpEEwOMg1FTZKtMW/j14tZSg48WPg3Yd+pCCuHdJ2CQJMS9vyfQT9ZOZegzA2M1b8D17VkehS5KbAL3OTbatM41jdyT8v6Sfkn2wnSTE6Q==";
+    public const string N_B64 = "oO4THAyoCT3xudIJcl0RX5sntlcgt0Y5aL2uYJHOBBK1GUAnTYvWyg0Cf9EhhVbsMYdjhaexngmXpyKNZEg5Pi3rm2o21vxKT7BVkotrIy8Rj9LR18PqUMG2WXua6vBkB/onfijhMi96KAqsOCpkISAtM3nJQmJ49YmCw9i7tUGoLrdURZ6Srm5zJjGctT76yP4cCmlJPGwc+IivYO9OcE8r0m0voZyAiAxGjdA+12DG0e+QmoGRyZ0A9y1Rtflcfny6wyrrxW6YiSA/mGfXk/3M+sRik5ZPuw0aGjY3GfXOPTbDttdAR/5WdozBb8IVfUljjBko1aF79RIAUcosjQ==";
     public const string E_B64 = "AQAB";
 }
