@@ -96,9 +96,9 @@ internal static class Program
             if (exe.IndexOf(".exe", StringComparison.OrdinalIgnoreCase) < 0) return;
             string cfg = exe + ".config";
             const string entry =
-                "<System.Windows.Forms.ApplicationConfigurationEntry>" +
+                "<System.Windows.Forms.ApplicationConfigurationSection>" +
                 "<add key=\"DpiAwareness\" value=\"PerMonitorV2\" />" +
-                "</System.Windows.Forms.ApplicationConfigurationEntry>";
+                "</System.Windows.Forms.ApplicationConfigurationSection>";
             if (!File.Exists(cfg))
             {
                 string canonical =

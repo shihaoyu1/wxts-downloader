@@ -34,7 +34,7 @@
 
 - **下载失败原因报告（FR-FAIL）**：任何一步失败（SSL 握手 / 链接过期 403 / 磁盘满 / 服务器资源中途变更 / 校验不过 / 分块重试尽……）都会归类成明确的错误类型 + 建议处理，自动落盘一份报告，主界面新增「失败报告」按钮**一键导出**（文本给人看，末尾附机器可读 JSON）；`--selftest-failure-report` 已进 CI
 - **GitHub 热补丁更新渠道（FR-HOT）**：站点隧道挂着、清单未签名、站点版本停更——任何一种都不再把你钉死在旧版上：客户端会再查一遍**本仓库的 GitHub Release**，有新版照常提示（正规 CA https + sha256 摘要核验 + 原子替换），与站点签名清单双通道互为备份；`--check-github-update [版本]` 可命令行自检整条链路（已进 CI）
-- **渲染质量修复（FR-RD，不改任何布局）**：裸 exe 没带 `.config` 时启动自动补写 PerMonitorV2 开关（高 DPI / 多屏 DPI 下不再被 DWM 位图拉糊）、`WS_EX_COMPOSITED` + 日志批量重绘（WM_SETREDRAW）消除闪烁撕裂、横幅按设备像素预渲染不再每帧重采样、全部自绘路径统一 HighQuality 质量档
+- **渲染质量修复（FR-RD，不改任何布局）**：**根因修复——`app.config` 里的 PMV2 开关节名原先误写成 `ApplicationConfigurationEntry`（官方节名是 `…ConfigurationSection`），WinForms 的 PerMonitorV2 从未真正生效**，高 DPI / 多屏 DPI 下窗口被 DWM 位图拉伸才是文字模糊的源头；现改为正确节名 + 裸 exe 启动自动补写该开关 + 进程级 `SetProcessDpiAwarenessContext` 兜底；另加 `WS_EX_COMPOSITED` + 日志批量重绘（WM_SETREDRAW）消除闪烁撕裂、横幅按设备像素预渲染不再每帧重采样、全部自绘路径统一 HighQuality 质量档
 - **隧道 501 自愈（FR-SRV）**：SakuraFrp 隧道开了「自动 HTTPS」，`http://` 访问会吃 501 —— 现在探测/下载/镜像全程自动升级 `https://` 重试（只对内置隧道域名生效，别的站不碰）；顺带修了客户端只读顶层 `payload/sig`、不认服务端 v2 嵌套 `manifest` 契约的问题（C-17）
 
 还顺带解决了几个容易踩的坑：
