@@ -121,6 +121,9 @@ public class MainActivity extends Activity {
     private long startTime = 0;
     private final StringBuilder logBuf = new StringBuilder();
     private String saveTreeUri = "";
+    /** 失败报告：失败时自动生成一份文本，「失败报告」按钮可导出/分享 */
+    private volatile String lastFailureReport = null;
+    private volatile String lastFailureFile = "";
 
     @Override // android.app.Activity
     protected void onCreate(Bundle bundle) {
@@ -304,7 +307,7 @@ public class MainActivity extends Activity {
                 pickSaveDir();
             }
         });
-        row2.addView(folderBtn, new LinearLayout.LayoutParams(dp(96), dp(36)));
+        row2.addView(folderBtn, new LinearLayout.LayoutParams(dp(84), dp(36)));
         Button updateBtn = new Button(this);
         updateBtn.setText("检查更新");
         updateBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
@@ -316,9 +319,23 @@ public class MainActivity extends Activity {
                 checkUpdate(false);
             }
         });
-        LinearLayout.LayoutParams updLp = new LinearLayout.LayoutParams(dp(88), dp(36));
+        LinearLayout.LayoutParams updLp = new LinearLayout.LayoutParams(dp(80), dp(36));
         updLp.leftMargin = dp(8);
         row2.addView(updateBtn, updLp);
+        Button failBtn = new Button(this);
+        failBtn.setText("失败报告");
+        failBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        failBtn.setTextColor(TXT);
+        failBtn.setBackground(glassBg(10));
+        failBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                exportFailureReport();
+            }
+        });
+        LinearLayout.LayoutParams failLp = new LinearLayout.LayoutParams(dp(84), dp(36));
+        failLp.leftMargin = dp(8);
+        row2.addView(failBtn, failLp);
         body.addView(row2, lp(0, 0, 10));
 
         // ── 进度 / 状态 / 日志 ──
@@ -738,6 +755,7 @@ private static final String DISCLAIMER =
 
     /* JADX INFO: Access modifiers changed from: private */
     public static String httpGet(String str) throws Exception {
+        str = upgradeTunnelUrl(str);
         HttpURLConnection httpURLConnection = tuneTls(str, (HttpURLConnection) new URL(str).openConnection());
         httpURLConnection.setConnectTimeout(15000);
         httpURLConnection.setReadTimeout(15000);
@@ -994,6 +1012,7 @@ private static final String DISCLAIMER =
                         MainActivity.this.deletePartFile();
                         if (!MainActivity.this.canceling) {
                             MainActivity.this.log("失败：" + e2.getClass().getSimpleName() + " " + e2.getMessage());
+                            MainActivity.this.recordFailure(e2);
                             String msg = e2.getMessage();
                             MainActivity.this.setStatus(msg != null && msg.length() > 0 ? "下载失败：" + msg : "下载失败");
                         }
@@ -1022,6 +1041,130 @@ private static final String DISCLAIMER =
                 }
             }
         }).start();
+    }
+
+    // ─────────────── 失败报告 + 隧道 501 自愈（对齐电脑版 FR-FAIL-01/02、FR-SRV-01） ───────────────
+    /** 内置隧道域名只认 https：http 链接自动升 https，别让用户撞上 501 白页 */
+    private static String upgradeTunnelUrl(String u) {
+        if (u == null) return null;
+        String t = u.trim();
+        if (t.length() == 0) return t;
+        if (isTunnelUrl(t) && t.regionMatches(true, 0, "http://", 0, 7)) {
+            return "https://" + t.substring(7);
+        }
+        return t;
+    }
+
+    /** 异常归类成「类型 + 建议」，口径和电脑版失败报告一致 */
+    private String[] classifyFailure(Throwable e) {
+        String m = e == null ? "" : String.valueOf(e.getMessage());
+        String cls = e == null ? "" : e.getClass().getSimpleName();
+        String low = m.toLowerCase();
+        if (cls.contains("SSL") || low.contains("ssl") || low.contains("handshake") || low.contains("certificate")) {
+            return new String[]{"SSL 握手失败", "校准手机时间（开自动同步）；还不行换个网络再试，个别运营商会卡 22016 端口"};
+        }
+        if (low.contains("timed out") || low.contains("timeout")) {
+            return new String[]{"连接超时", "换个网络再试；隧道节点偶尔抽风，回站点重新复制一条新链接（旧的 30 分钟过期）"};
+        }
+        if (cls.contains("UnknownHost")) {
+            return new String[]{"域名解析失败", "检查手机网络 / DNS；域名解析不出来时直接用节点 IP 那条链接"};
+        }
+        if (low.contains("connection reset") || low.contains("broken pipe") || low.contains("unexpected end")) {
+            return new String[]{"连接被中途断开", "多半是对面限速或掐连接，把连接数降到 16 / 8 再试，别开过载"};
+        }
+        if (low.contains("http 403")) {
+            return new String[]{"链接过期或被拒（403）", "回站点重新点一次「多线程」复制新链接（有效期 30 分钟）"};
+        }
+        if (low.contains("http 404")) {
+            return new String[]{"文件不存在（404）", "文件可能被删了或改名了，回站点刷新列表确认"};
+        }
+        if (low.contains("http 501")) {
+            return new String[]{"隧道 501（http 访问了 https 端口）", "把链接开头的 http:// 换成 https://，或直接从站点复制链接"};
+        }
+        if (low.contains("http 5")) {
+            return new String[]{"服务器 5xx", "服务器那边的问题，过几分钟再试；一直这样把报告发我"};
+        }
+        if (low.contains("磁盘空间不足")) {
+            return new String[]{"磁盘空间不足", "清理手机空间，或换一个保存位置再下"};
+        }
+        if (low.contains("不是分段响应") || low.contains("content-range")) {
+            return new String[]{"服务器不支持分段下载", "把连接数改成「1 单连」再试（对面不理 Range 时多开只会把文件写错位）"};
+        }
+        if (low.contains("校验") || low.contains("md5")) {
+            return new String[]{"下载完校验不通过", "多半是中途被掐断，重下一次；一直不过就换连接数或换时间段"};
+        }
+        if (low.contains("拿不到文件大小")) {
+            return new String[]{"探测不到文件大小", "链接可能没签名或已过期，回站点重新复制；个别不支持 Range 的源也会这样"};
+        }
+        return new String[]{"下载失败", "先重试一次；反复失败把这份报告发我（里面有现场日志）"};
+    }
+
+    /** 失败时自动落盘一份报告；「失败报告」按钮可再导出 / 分享 */
+    private void recordFailure(Throwable e) {
+        try {
+            String[] kind = classifyFailure(e);
+            StringBuilder sb = new StringBuilder();
+            sb.append("妄想天使 · 多线程下载器 —— 下载失败报告\n");
+            sb.append("版本：").append(AppVersion).append("（Android）\n");
+            sb.append("时间：").append(new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.CHINA).format(new java.util.Date())).append("\n");
+            sb.append("机型：").append(Build.MANUFACTURER).append(" ").append(Build.MODEL)
+              .append(" · Android ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
+            sb.append("链接：").append(urlInput != null ? urlInput.getText().toString().trim() : "").append("\n");
+            sb.append("连接数：").append(threads).append("\n");
+            sb.append("已下/总大小：").append(human(gotBytes.get())).append(" / ").append(human(totalBytes)).append("\n");
+            sb.append("错误类型：").append(kind[0]).append("\n");
+            sb.append("异常：").append(e == null ? "(无)" : (e.getClass().getSimpleName() + ": " + e.getMessage())).append("\n\n");
+            sb.append("建议：\n  - ").append(kind[1].replace("；", "\n  - ")).append("\n\n");
+            StringWriter sw = new StringWriter();
+            if (e != null) e.printStackTrace(new PrintWriter(sw));
+            sb.append("堆栈：\n").append(sw.toString()).append("\n");
+            String tail = logBuf.toString();
+            if (tail.length() > 3000) tail = tail.substring(tail.length() - 3000);
+            sb.append("最近日志：\n").append(tail);
+            lastFailureReport = sb.toString();
+            File dir = getExternalFilesDir(null);
+            if (dir == null) dir = getFilesDir();
+            File f = new File(dir, "失败报告-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.CHINA).format(new java.util.Date()) + ".txt");
+            FileOutputStream fos = new FileOutputStream(f);
+            fos.write(lastFailureReport.getBytes("UTF-8"));
+            fos.close();
+            lastFailureFile = f.getAbsolutePath();
+            log("[!] 失败报告已生成：" + kind[0] + "（点「失败报告」可导出）");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 一键导出：整份报告 + 分享（微信/QQ/邮件都行） */
+    private void exportFailureReport() {
+        final String rep = lastFailureReport;
+        if (rep == null || rep.length() == 0) {
+            toast("还没有失败报告 —— 下载失败后会自动生成，再点这里导出");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("失败报告")
+                .setMessage(rep.length() > 4000 ? rep.substring(0, 4000) + "\n…（完整版已存到 " + lastFailureFile + "）" : rep)
+                .setPositiveButton("分享", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int w) {
+                        try {
+                            Intent it = new Intent(Intent.ACTION_SEND);
+                            it.setType("text/plain");
+                            it.putExtra(Intent.EXTRA_SUBJECT, "妄想天使下载器 失败报告 " + AppVersion);
+                            it.putExtra(Intent.EXTRA_TEXT, rep);
+                            startActivity(Intent.createChooser(it, "分享失败报告"));
+                        } catch (Exception ex) {
+                            toast("分享失败：" + ex.getMessage());
+                        }
+                    }
+                })
+                .setNegativeButton("保存位置", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int w) {
+                        toast("报告已保存：" + lastFailureFile);
+                    }
+                })
+                .show();
     }
 
     /** 失败/取消时把 .part 临时文件删掉（成功路径由 publishToDownloads 删） */
@@ -1242,6 +1385,9 @@ private static final String DISCLAIMER =
             if (responseCode == 401 || responseCode == 403) {
                 throw new Exception("服务器拒绝访问（HTTP " + responseCode + "），请确认链接带签名且未过期");
             }
+            if (responseCode == 501) {
+                throw new Exception("HTTP 501：这条隧道只认 https，把链接开头的 http:// 换成 https:// 再试");
+            }
             throw new Exception("HTTP " + responseCode);
         } catch (Throwable th) {
             httpURLConnectionOpen.disconnect();
@@ -1250,6 +1396,7 @@ private static final String DISCLAIMER =
     }
 
     private HttpURLConnection open(String str, long j, long j2) throws Exception {
+        str = upgradeTunnelUrl(str);            // 内置隧道走 http 会被 SakuraFrp 甩 501，先升 https
         HttpURLConnection httpURLConnection = tuneTls(str, (HttpURLConnection) new URL(str).openConnection());
         httpURLConnection.setConnectTimeout(20000);
         httpURLConnection.setReadTimeout(60000);

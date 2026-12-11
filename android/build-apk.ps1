@@ -4,11 +4,12 @@ $ErrorActionPreference = 'Stop'
 #   JAVA_HOME                       : JDK 根目录（默认本机安装的 21）
 # 需要的 SDK 组件：build-tools;34.0.0（aapt2）、build-tools;35.0.0（d8/zipalign/apksigner）、
 # platforms;android-34。Windows / Linux 都能跑（自动适配 .exe/.bat 后缀与路径分隔符）。
-$SDK  = if ($env:ANDROID_HOME) { $env:ANDROID_HOME }
-        elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT }
-        else { 'C:\Android\Sdk' }
-$JDK  = if ($env:JAVA_HOME) { $env:JAVA_HOME } else { 'C:\Program Files\Java\jdk-21.0.12' }
-$IsWin = ($env:OS -eq 'Windows_NT')          # Windows PowerShell 5.1 没有 $IsWindows
+$SDK = $env:ANDROID_HOME
+if (-not $SDK) { $SDK = $env:ANDROID_SDK_ROOT }
+if (-not $SDK) { $SDK = 'C:\Android.Sdk' }
+$JDK = $env:JAVA_HOME
+if (-not $JDK) { $JDK = 'C:\Program Files\Java\jdk-21.0.12' }
+$IsWin = ($env:OS -eq 'Windows_NT')
 $Exe  = if ($IsWin) { '.exe' } else { '' }
 
 # 相对/拼接路径转换（注意别叫 RP：内置别名 rp=Remove-ItemProperty，别名优先级高于函数）：工程内文件一律用相对路径（aapt2/老 d8 对含中文的绝对路径有 bug，
