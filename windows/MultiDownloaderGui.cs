@@ -207,7 +207,7 @@ public class MainForm : Form
     private readonly List<HttpWebRequest> activeRequests = new List<HttpWebRequest>();
     private Image banner;
     private const int BannerH = 138;
-    public const string AppVersion = "2.15";
+    public const string AppVersion = "2.16";
     private TextBox saveDirBox;
     private GlassButton browseBtn;
     private GlassButton updateBtn;
@@ -1283,9 +1283,13 @@ public class MainForm : Form
     private void CheckUpdate(bool silent)
     {
         List<string> cands = new List<string>();
+        // C-21：更新检查只问「我们自己的站点」。
+        // 以前会把输入框 / 上次下载的 origin 也当更新源去问 /api/tool-version ——
+        // 你贴过 kali.download 之类的链接，它就被记成 origin，每次开程序都去问人家要更新，
+        // 对方 404 就刷一行「更新检查失败」，看着像被劫持，其实是我们自己在问外人。
         string fromBox = DeriveOrigin((urlBox.Text ?? "").Trim());
-        if (fromBox.Length > 0) cands.Add(fromBox);
-        if (!string.IsNullOrEmpty(_lastOrigin) && !cands.Contains(_lastOrigin)) cands.Add(_lastOrigin);
+        if (fromBox.Length > 0 && IsSiteHost(fromBox)) cands.Add(fromBox);
+        if (!string.IsNullOrEmpty(_lastOrigin) && IsSiteHost(_lastOrigin) && !cands.Contains(_lastOrigin)) cands.Add(_lastOrigin);
         foreach (string s in SITE_ORIGINS)
             if (!cands.Contains(s)) cands.Add(s);
 
@@ -2835,6 +2839,25 @@ public class MainForm : Form
             lock (certLock) { return PinnedHosts.Contains(host); }
         }
         catch { return false; }
+    }
+
+    /// 这个 URL 的主机是不是我们自己的站点（SITE_ORIGINS 里的域名 / 节点 IP）
+    private static bool IsSiteHost(string url)
+    {
+        try
+        {
+            string host = new Uri(url).Host;
+            foreach (string o in SITE_ORIGINS)
+            {
+                try
+                {
+                    if (string.Equals(new Uri(o).Host, host, StringComparison.OrdinalIgnoreCase)) return true;
+                }
+                catch { }
+            }
+        }
+        catch { }
+        return false;
     }
 
     /// 探测，必要时自动把内置隧道域名从 http 升级成 https 重试（FR-SRV-01）。
