@@ -207,7 +207,7 @@ public class MainForm : Form
     private readonly List<HttpWebRequest> activeRequests = new List<HttpWebRequest>();
     private Image banner;
     private const int BannerH = 138;
-    public const string AppVersion = "2.14";
+    public const string AppVersion = "2.15";
     private TextBox saveDirBox;
     private GlassButton browseBtn;
     private GlassButton updateBtn;
@@ -1675,7 +1675,25 @@ public class MainForm : Form
         try
         {
             string cur = Application.ExecutablePath;
-            string tmp = Path.Combine(Path.GetTempPath(), "wxts_update_new.exe");
+            // C-20：每轮用独立的临时文件名。以前固定写 %TEMP%\wxts_update_new.exe，
+            // 上一轮失败的残留（或杀软/索引器正扫它）会把文件锁住，下载/搬运直接报
+            // 「正由另一进程使用」——更新永远装不上。现在：换名 + 顺手清理旧残留。
+            string stamp2 = DateTime.Now.ToString("yyyyMMddHHmmss") + "_" + Guid.NewGuid().ToString("N").Substring(0, 6);
+            string tmp = Path.Combine(Path.GetTempPath(), "wxts_update_" + stamp2 + ".exe");
+            try
+            {
+                string stale = Path.Combine(Path.GetTempPath(), "wxts_update_new.exe");
+                if (File.Exists(stale)) File.Delete(stale);
+            }
+            catch { }
+            try
+            {
+                foreach (string old in Directory.GetFiles(Path.GetTempPath(), "wxts_update_*.exe"))
+                {
+                    try { if (old != tmp) File.Delete(old); } catch { }
+                }
+            }
+            catch { }
             // FR-SEC-02：禁止 WebClient 直接覆盖正在运行的自身 exe —— 先下到 .new，验完再换
             DownloadUpdateFile(url, tmp);
             if (wantSize >= 0)
@@ -1703,8 +1721,8 @@ public class MainForm : Form
             try
             {
                 // Windows 允许改名正在运行的 exe：cur → .old，.new → cur，然后启动新进程退出
-                File.Move(cur, cur + ".old");
-                File.Move(tmp, cur);
+                MoveWithRetry(cur, cur + ".old", 8);
+                MoveWithRetry(tmp, cur, 25);   // 新下载的 exe 常被杀软实时扫描锁住，最多等 ~4 秒
             }
             catch (Exception mex)
             {
@@ -1714,7 +1732,19 @@ public class MainForm : Form
                 StringBuilder sb2 = new StringBuilder();
                 sb2.AppendLine("@echo off");
                 sb2.AppendLine("timeout /t 2 /nobreak >nul");
-                sb2.AppendLine("copy /y \"" + tmp + "\" \"" + cur + "\" >nul");
+                sb2.AppendLine("set N=0");
+                sb2.AppendLine(":retry");
+                sb2.AppendLine("copy /y \"" + tmp + "\" \"" + cur + "\" >nul 2>&1");
+                sb2.AppendLine("if not errorlevel 1 goto ok");
+                sb2.AppendLine("set /a N+=1");
+                sb2.AppendLine("if %N% GEQ 30 goto giveup");
+                sb2.AppendLine("timeout /t 1 /nobreak >nul");
+                sb2.AppendLine("goto retry");
+                sb2.AppendLine(":ok");
+                sb2.AppendLine("start \"\" \"" + cur + "\"");
+                sb2.AppendLine("del \"" + bat + "\"");
+                sb2.AppendLine("exit /b 0");
+                sb2.AppendLine(":giveup");
                 sb2.AppendLine("start \"\" \"" + cur + "\"");
                 sb2.AppendLine("del \"" + bat + "\"");
                 File.WriteAllText(bat, sb2.ToString(), Encoding.Default);
@@ -1735,6 +1765,30 @@ public class MainForm : Form
         {
             SetStatus("更新失败：" + ex.Message, Color.FromArgb(255, 150, 150));
             Log("[!] 更新失败：" + ex.Message);
+            if (ex.Message.IndexOf("另一进程", StringComparison.Ordinal) >= 0 ||
+                ex.Message.IndexOf("being used", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                Log("[i] 多半是安全软件正在扫描刚下好的 exe：等两三秒再点一次「检查更新」；急用就直接用浏览器从站点下载覆盖。");
+            }
+        }
+    }
+
+    /// 被杀软 / 搜索索引短暂占用时 File.Move 会抛「正由另一进程使用」——退避重试几次基本都能过
+    private static void MoveWithRetry(string src, string dst, int tries)
+    {
+        for (int i = 0; ; i++)
+        {
+            try
+            {
+                if (File.Exists(dst)) File.Delete(dst);
+                File.Move(src, dst);
+                return;
+            }
+            catch (IOException)
+            {
+                if (i >= tries) throw;
+                Thread.Sleep(150 + i * 120);
+            }
         }
     }
 
