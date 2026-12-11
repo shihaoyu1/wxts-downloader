@@ -41,12 +41,15 @@ def main():
         "expires": int(time.time()) + 3600,
         "windows": {"version": "9.9.9", "size": 12345, "sha256": "ab" * 32, "url": "/static/tools/x.exe"},
         "android": {"version": "9.9.9", "size": 12345, "sha256": "cd" * 32, "url": "/static/tools/y.apk"},
+        # 与 site/server.py 的 v2.18 契约一致：签名载荷带 key_id（签名公钥指纹），
+        # 客户端验签失败时用来对账「服务端用的钥匙 vs 客户端信任的钥匙」
+        "key_id": updatesig.key_fingerprint(updatesig.pub_of(key)),
     }
     payload = json.dumps(payload_obj, ensure_ascii=False, sort_keys=True,
                          separators=(",", ":")).encode("utf-8")
     sig = updatesig.sign_manifest(key, payload)
     out = {"payload": base64.b64encode(payload).decode("ascii"),
-           "sig": sig, "alg": "rsasha256-pkcs1v1_5", "ok": True}
+           "sig": sig, "alg": "rsasha256-pkcs1v1_5", "key_id": payload_obj["key_id"], "ok": True}
 
     if tamper:
         # 篡改：换 payload 内容但保留旧签名 → 客户端必须拒绝

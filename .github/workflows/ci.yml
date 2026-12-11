@@ -92,13 +92,21 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: 生成测试签名密钥对（公钥注入客户端源码，私钥留给本步签名清单）
+      - name: 生成测试签名密钥（当前键 + 历史键 + 未知键；公钥注入客户端源码）
         run: |
-          # 覆盖 windows/UpdatePubkey.cs 为本 runner 的测试公钥；
+          # 键 A = 当前签名键（信任链 #0）；键 B = 历史键（模拟轮换后保留在链里的旧公钥）；
+          # 键 C = 未知键（不在链里，签名必须被拒）。
           # 发布方自己跑同一命令即可换上长期密钥（私钥写入 site/update_key.json，gitignore 排除）
-          python tools/make_update_key.py
+          python tools/make_update_key.py --no-carry --priv site/update_key.json
           if (-not (Test-Path windows/UpdatePubkey.cs)) { throw "UpdatePubkey.cs missing" }
           if (-not (Test-Path site/update_key.json)) { throw "site/update_key.json missing" }
+          python tools/make_update_key.py --no-carry --priv key-legacy.json --cs key-legacy.cs
+          # 信任链 = [A(当前), B(历史)]：--pubkey-only 从已有私钥导公钥进链头，并把 B 追加为历史键
+          python tools/make_update_key.py --pubkey-only --priv site/update_key.json --also-pub key-legacy.json
+          python tools/make_update_key.py --no-carry --priv key-unknown.json --cs key-unknown.cs
+          # 配对自检（2026-12 事故缺的这道闸）：私钥必须与链中某把公钥配对
+          python tools/make_update_key.py --verify site/update_key.json windows/UpdatePubkey.cs
+          if ($LASTEXITCODE -ne 0) { throw "密钥配对自检失败：私钥与信任链不配对" }
         shell: pwsh
 
       - name: 编译（README 同款参数 + DPI manifest + 验签公钥源；cmd 原生语法）
@@ -122,19 +130,28 @@ jobs:
         # 拿到的是上一条 python 的退出码；cmd 会等进程结束并如实传递退出码
         shell: cmd
         run: |
-          rem 1) 正常清单：签名与编译进去的公钥匹配 -- 退出码 0
+          rem 1) 当前键签名：签名与编译进去的信任链 #0 匹配 -- 退出码 0
           python tools/make_test_manifest.py site/update_key.json manifest.json 5
           WxtsDownloader-win.exe --check-manifest manifest.json 4
           if %ERRORLEVEL% NEQ 0 exit /b 1
-          rem 2) 篡改清单（版本号被换，签名保持旧值）-- 退出码 2
+          rem 2) 历史键签名（轮换过渡期，旧私钥的签名仍须由链内历史公钥验过）-- 退出码 0
+          rem    2026-12 事故回归用例：服务端换钥匙不该砸断老客户端的更新通道
+          python tools/make_test_manifest.py key-legacy.json manifest-legacy.json 5
+          WxtsDownloader-win.exe --check-manifest manifest-legacy.json 4
+          if %ERRORLEVEL% NEQ 0 exit /b 1
+          rem 3) 未知键签名（不在信任链里的钥匙）-- 退出码 2，必须拒
+          python tools/make_test_manifest.py key-unknown.json manifest-unknown.json 5
+          WxtsDownloader-win.exe --check-manifest manifest-unknown.json 4
+          if %ERRORLEVEL% NEQ 2 exit /b 1
+          rem 4) 篡改清单（版本号被换，签名保持旧值）-- 退出码 2
           python tools/make_test_manifest.py site/update_key.json manifest-bad.json 5 --tamper
           WxtsDownloader-win.exe --check-manifest manifest-bad.json 4
           if %ERRORLEVEL% NEQ 2 exit /b 1
-          rem 3) 防回滚：manifest_version 3 低于 floor 4 -- 退出码 2
+          rem 5) 防回滚：manifest_version 3 低于 floor 4 -- 退出码 2
           python tools/make_test_manifest.py site/update_key.json manifest-old.json 3
           WxtsDownloader-win.exe --check-manifest manifest-old.json 4
           if %ERRORLEVEL% NEQ 2 exit /b 1
-          echo UPDATE CHAIN E2E OK ^(verify / tamper-reject / anti-rollback^)
+          echo UPDATE CHAIN E2E OK ^(current / legacy-accept / unknown-reject / tamper-reject / anti-rollback^)
           rem 最后一条 exe 的退出码是预期的 2（防回滚被拒）—— 脚本本身要显式置 0
           exit /b 0
 
@@ -160,7 +177,58 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: WxtsDownloader-windows-exe
+          name: WxtsDownloader-windows-exe-testkeys   # 内嵌的是 runner 测试键，仅供排查，不可发布
+          path: |
+            WxtsDownloader-win.exe
+            WxtsDownloader-win.exe.config
+
+  # ── Windows 发布构建：用**仓库里提交的生产信任链**编译（不覆盖测试键）──
+  #    产物可直接作为 Release 资产发布给用户；另拉线上站点实测：
+  #    内嵌信任链必须验得动生产服务器的真实签名（配对事故的门禁）
+  windows-release:
+    name: Windows · 发布构建（生产信任链）
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 编译（仓库提交的 UpdatePubkey.cs，不注入测试键）
+        shell: cmd
+        run: >-
+          C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:anycpu /out:WxtsDownloader-win.exe /win32icon:windows\app.ico /win32manifest:windows\app.manifest /resource:android\res\drawable\banner.jpg,WxtsBanner /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll windows\MultiDownloaderGui.cs windows\UpdatePubkey.cs
+
+      - name: app.config 就位（PerMonitorV2 的 .NET Framework 4.7+ 开关）
+        shell: cmd
+        run: copy windows\app.config WxtsDownloader-win.exe.config
+
+      - name: 校验产物
+        shell: pwsh
+        run: |
+          $exe = Get-Item .\WxtsDownloader-win.exe
+          Write-Output ("EXE size: " + $exe.Length)
+          if ($exe.Length -lt 200KB) { throw "exe suspiciously small: $($exe.Length)" }
+          $chain = (Select-String -Path windows\UpdatePubkey.cs -Pattern '"[A-Za-z0-9+/=]{100,}"').Count
+          Write-Output ("Trust chain keys: " + $chain)
+          if ($chain -lt 1) { throw "no pubkey in UpdatePubkey.cs" }
+
+      - name: 线上清单实测（内嵌信任链必须验动生产服务器签名；不可达则软跳过）
+        shell: cmd
+        run: |
+          rem 拉生产站点的 /api/tool-version，把嵌套 manifest 展平后用 --check-manifest 验；
+          rem 提交的信任链若与服务端私钥不配对（2026-12 事故），这一步会红，防再犯
+          curl -k -fsS --max-time 20 https://frp-jar.com:22016/api/tool-version -o live-tool-version.json
+          if %ERRORLEVEL% NEQ 0 (echo LIVE SERVER UNREACHABLE, SOFT SKIP & exit /b 0)
+          python -c "import json; d=json.load(open('live-tool-version.json', encoding='utf-8')); m=d.get('manifest') or {}; json.dump(m, open('live-manifest.json','w', encoding='utf-8'))"
+          WxtsDownloader-win.exe --check-manifest live-manifest.json 0
+          if %ERRORLEVEL% NEQ 0 exit /b 1
+          echo LIVE MANIFEST VERIFY OK ^(committed trust chain accepts production server sig^)
+          exit /b 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WxtsDownloader-windows-release
           path: |
             WxtsDownloader-win.exe
             WxtsDownloader-win.exe.config

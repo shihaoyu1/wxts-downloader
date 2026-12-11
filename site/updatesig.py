@@ -81,6 +81,19 @@ def pub_of(key):
     return {"n": int(key["n"]), "e": int(key["e"])}
 
 
+def key_fingerprint(pub) -> str:
+    """公钥指纹：模数 sha256 的前 8 位十六进制。
+
+    不是安全边界，是**运维对账**用的 hint：服务端把它写进签名载荷的 key_id
+    （/api/tool-version 的 manifest 里），客户端验签失败时把自己的信任链指纹
+    和它摆在一起 —— 「服务签名错了」从一句空话变成一眼能看出差在哪把钥匙
+    （2026-12 轮换事故的教训：公钥/私钥不配对，日志里却只剩「验证失败」）。
+    """
+    n = int(pub["n"])
+    nb = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return hashlib.sha256(nb).hexdigest()[:8]
+
+
 def sign_manifest(key, payload: bytes) -> str:
     """返回 base64 签名（manifest JSON 里传输用）。"""
     return base64.b64encode(rsa_sign(key, payload)).decode("ascii")

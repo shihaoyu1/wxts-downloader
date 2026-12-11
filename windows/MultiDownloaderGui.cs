@@ -207,7 +207,7 @@ public class MainForm : Form
     private readonly List<HttpWebRequest> activeRequests = new List<HttpWebRequest>();
     private Image banner;
     private const int BannerH = 138;
-    public const string AppVersion = "2.17";
+    public const string AppVersion = "2.18";
     private TextBox saveDirBox;
     private GlassButton browseBtn;
     private GlassButton updateBtn;
@@ -1324,9 +1324,21 @@ public class MainForm : Form
                         throw new Exception("清单未签名（服务端未配置更新私钥），拒绝站点通道自动更新");
                     }
                     byte[] payload = Convert.FromBase64String(payloadB64);
-                    if (!VerifyUpdateSig(payload, sigB64))
-                        throw new Exception("清单签名验证失败，已忽略本次更新");
                     string payloadJson = Encoding.UTF8.GetString(payload);
+                    int sigKey; string sigKeyId;
+                    if (!VerifyUpdateSig(payload, sigB64, out sigKey, out sigKeyId))
+                    {
+                        // 验签失败：把「服务端声明的 key_id」和「本客户端信任的 key_id」
+                        // 摆在一起 —— 服务签名配不配对一眼可见，不再只能喊一句「签名错了」
+                        string serverKid = "unknown";
+                        Dictionary<string, object> pm0 = JsonParseObj(payloadJson);
+                        if (pm0 != null && pm0.ContainsKey("key_id"))
+                            serverKid = JsonStr(pm0["key_id"], "unknown");
+                        throw new Exception("清单签名验证失败：服务端 key_id=" + serverKid +
+                            "，本客户端信任 key_id=[" + TrustedKeyIds() +
+                            "] —— 服务端签名钥匙与客户端信任链不配对；请先用 GitHub 渠道更新一次客户端");
+                    }
+                    Log("[i] 清单签名验证通过（服务端 key_id=" + sigKeyId + "，匹配信任链 #" + sigKey + "）");
                     Dictionary<string, object> pm = JsonParseObj(payloadJson);
                     long mv = JsonLong(pm != null && pm.ContainsKey("manifest_version") ? pm["manifest_version"] : null, 0);
                     long expires = JsonLong(pm != null && pm.ContainsKey("expires") ? pm["expires"] : null, 0);
@@ -1391,21 +1403,58 @@ public class MainForm : Form
     }
 
     // ── RSA-SHA256 验签（FR-SEC-02）：公钥编译进客户端，绝不从网络取 ──
-    private static bool VerifyUpdateSig(byte[] payload, string sigB64)
+    private static bool VerifyUpdateSig(byte[] payload, string sigB64, out int keyIndex, out string keyId)
     {
+        keyIndex = -1;
+        keyId = "";
         try
         {
             byte[] sig = Convert.FromBase64String(sigB64);
-            using (RSACryptoServiceProvider rsa = new RSACryptoServiceProvider())
+            for (int i = 0; i < UpdateKey.N_B64.Length; i++)
             {
-                RSAParameters rp = new RSAParameters();
-                rp.Modulus = Convert.FromBase64String(UpdateKey.N_B64);
-                rp.Exponent = Convert.FromBase64String(UpdateKey.E_B64);
-                rsa.ImportParameters(rp);
-                return rsa.VerifyData(payload, CryptoConfig.MapNameToOID("SHA256"), sig);
+                using (RSACryptoServiceProvider rsa = new RSACryptoServiceProvider())
+                {
+                    RSAParameters rp = new RSAParameters();
+                    rp.Modulus = Convert.FromBase64String(UpdateKey.N_B64[i]);
+                    rp.Exponent = Convert.FromBase64String(UpdateKey.E_B64);
+                    rsa.ImportParameters(rp);
+                    if (rsa.VerifyData(payload, CryptoConfig.MapNameToOID("SHA256"), sig))
+                    {
+                        keyIndex = i;
+                        keyId = KeyFingerprint(rp.Modulus);
+                        return true;
+                    }
+                }
             }
+            return false;
         }
         catch { return false; }
+    }
+
+    // 公钥指纹 = 模数 sha256 前 8 位十六进制，与服务端签名载荷里的 key_id 同算法
+    //（tools/make_update_key.py 的 key_fingerprint）；对账「服务端用的钥匙」和
+    // 「客户端信任的钥匙」全靠它，日志里一眼看出配不配对。
+    private static string KeyFingerprint(byte[] modulus)
+    {
+        using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+        {
+            byte[] h = sha.ComputeHash(modulus);
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            for (int i = 0; i < 4; i++) sb.Append(h[i].ToString("x2"));
+            return sb.ToString();
+        }
+    }
+
+    private static string TrustedKeyIds()
+    {
+        System.Text.StringBuilder sb = new System.Text.StringBuilder();
+        for (int i = 0; i < UpdateKey.N_B64.Length; i++)
+        {
+            if (i > 0) sb.Append(", ");
+            try { sb.Append(KeyFingerprint(Convert.FromBase64String(UpdateKey.N_B64[i]))); }
+            catch { sb.Append("?"); }
+        }
+        return sb.ToString();
     }
 
     /// CI / 手工检查清单：退出码 0=可信 / 2=不可信。
@@ -1420,12 +1469,26 @@ public class MainForm : Form
             if (payloadB64.Length == 0) { Console.WriteLine("payload: (missing)"); return 2; }
             if (sigB64.Length == 0) { Console.WriteLine("sig: (unsigned) —— NFR-2 拒绝未签名清单"); return 2; }
             byte[] payload = Convert.FromBase64String(payloadB64);
-            if (!VerifyUpdateSig(payload, sigB64)) { Console.WriteLine("sig: INVALID"); return 2; }
+            int ki; string kid;
+            if (!VerifyUpdateSig(payload, sigB64, out ki, out kid))
+            {
+                string serverKid = "unknown";
+                try
+                {
+                    Dictionary<string, object> pm0 = JsonParseObj(Encoding.UTF8.GetString(payload));
+                    if (pm0 != null && pm0.ContainsKey("key_id")) serverKid = JsonStr(pm0["key_id"], "unknown");
+                }
+                catch { }
+                Console.WriteLine("sig: INVALID（服务端 key_id=" + serverKid +
+                    "，信任链 key_id=[" + TrustedKeyIds() + "]）");
+                return 2;
+            }
             string payloadJson = Encoding.UTF8.GetString(payload);
             Dictionary<string, object> pm = JsonParseObj(payloadJson);
             long mv = JsonLong(pm != null && pm.ContainsKey("manifest_version") ? pm["manifest_version"] : null, -1);
             long expires = JsonLong(pm != null && pm.ContainsKey("expires") ? pm["expires"] : null, 0);
-            Console.WriteLine("sig: VALID  manifest_version=" + mv + "  expires=" + expires);
+            Console.WriteLine("sig: VALID  manifest_version=" + mv + "  expires=" + expires +
+                "  key_id=" + kid + "（信任链 #" + ki + "）");
             if (mv < floor) { Console.WriteLine("manifest_version " + mv + " < floor " + floor + "（防回滚）"); return 2; }
             if (expires > 0 && expires <= DateTimeOffset.Now.ToUnixTimeSeconds()) { Console.WriteLine("manifest expired（防冻结）"); return 2; }
             Console.WriteLine("MANIFEST OK");

@@ -5,7 +5,7 @@
   A. 签名直链新语义（FR-SRV-01）：exp-nonce-sig 三段式、篡改 403、换名 403
   B. 已受理会话宽限（FR-SRV-02）：过期+活跃会话 → 仍放行；过期+无会话 → 403
   C. ETag / If-Range / If-None-Match（FR-SRV-04）：304 / 匹配 206 / 不匹配 200
-  D. /api/tool-version 签名清单（FR-SEC-02）：RSA-SHA256 验签 + 篡改拒绝
+  D. /api/tool-version 签名清单（FR-SEC-02）：RSA-SHA256 验签 + 篡改拒绝 + key_id 配对对账
   E. zip-raw 内部门令（PR#1 语义回归）：无门令 403
   F. bench 双限速模式（FR-QA-01）：global / per-connection 可切换且 X-Limit-Mode 如实标注
 
@@ -202,6 +202,12 @@ def main():
                                 separators=(",", ":")).encode("utf-8")
         ck(not updatesig.rsa_verify(updatesig.pub_of(key), fake_bytes, base64.b64decode(man["sig"])),
            "D5 篡改清单内容 → 验签失败（拒绝中间人替换）")
+        # key_id（公钥指纹）配对对账：签名载荷里声明「用哪把钥匙签的」，
+        # 客户端验签失败时拿它与自己的信任链对比（2026-12 轮换事故的教训）
+        ck(pj.get("key_id") == updatesig.key_fingerprint(updatesig.pub_of(key)),
+           "D6 签名载荷 key_id = 服务端私钥配对公钥的指纹")
+        ck(man.get("key_id") == pj.get("key_id"),
+           "D7 manifest 信封 key_id 与签名载荷一致（运维裸眼对账用）")
 
         # ── F. bench 双限速模式 ──
         # bench 启动要先生成 64MB 随机文件，用轮询等就绪

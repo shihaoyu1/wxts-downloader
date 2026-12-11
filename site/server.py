@@ -548,14 +548,20 @@ def tool_version_info():
         "windows": {k: out["windows"].get(k) for k in ("version", "size", "sha256", "url")},
         "android": {k: out["android"].get(k) for k in ("version", "size", "sha256", "url")},
     }
+    key = _update_key()
+    if key:
+        # key_id（签名公钥指纹）进**被签名的载荷**里：客户端验签失败时能对出
+        # 「服务端用的钥匙」vs「自己信任的钥匙」差在哪（2026-12 轮换事故的教训，
+        # 老日志里只剩一句「签名验证失败」，谁也说不清是哪边换了钥匙）。
+        payload_obj["key_id"] = updatesig.key_fingerprint(updatesig.pub_of(key))
     payload_bytes = json.dumps(payload_obj, ensure_ascii=False,
                                sort_keys=True, separators=(",", ":")).encode("utf-8")
-    key = _update_key()
     if key:
         out["manifest"] = {
             "payload": base64.b64encode(payload_bytes).decode("ascii"),
             "sig": updatesig.sign_manifest(key, payload_bytes),
             "alg": "rsasha256-pkcs1v1_5",
+            "key_id": payload_obj["key_id"],   # 信封里再裸放一份，纯运维对账 hint（不参与验签）
         }
     else:
         # 无私钥（默认部署）时不给 manifest 字段：老客户端不受影响，
